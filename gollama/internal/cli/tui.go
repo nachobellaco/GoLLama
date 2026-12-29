@@ -1305,11 +1305,11 @@ func createAgentPlan(ctx context.Context, cfg *config.Config, router *modelRoute
 	memBlock := mem.FormatSystemBlockWithEmbedder(ctx, router.embedder(cfg), goal, 6)
 
 	sysPrompt := active.SystemText + memBlock +
-		"\n\nEres un planificador técnico. Divide el objetivo en 2 a 6 tareas concretas y ordenadas. " +
-		"Responde ÚNICAMENTE con JSON válido usando este formato exacto:\n" +
-		`{"tareas":[{"id":1,"titulo":"descripción breve","rol":"agente o programador","script":"archivo.py opcional"}]}` +
-		"\nUsa rol \"programador\" para escribir/probar/corregir código o scripts y rol \"agente\" para planear, analizar o resumir." +
-		" Solo rellena \"script\" con ruta relativa (ej: prueba.py) si la tarea involucra un archivo de script dentro del sandbox."
+		"\n\nDivide el objetivo del usuario en 2 a 4 tareas reales y concretas (NO uses frases genéricas ni copies ejemplos)." +
+		"\nResponde solo con una línea por tarea usando el separador | (sin saludos ni explicaciones):" +
+		"\nTAREA 1 | programador | nombre.ext | redactar el código concreto" +
+		"\nReglas: en la segunda columna escribe exactamente 'programador' (código/scripts) o 'agente' (análisis/revisión)." +
+		" En la tercera columna escribe el nombre real del archivo si aplica (o '-' si no aplica). En la cuarta columna escribe la acción específica."
 
 	res, err := activeClient.ChatStream(ctx, llama.ChatRequest{
 		Model: active.Model,

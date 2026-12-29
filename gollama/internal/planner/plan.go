@@ -2,6 +2,7 @@ package planner
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -84,11 +85,15 @@ func (s *Store) Clear() error {
 }
 
 var (
-	reJSONBlock   = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\}|\\[.*?\\])\\s*```")
-	reNumberedRow = regexp.MustCompile(`^\s*(\d+)[\.\)\-:]\s+(.+)$`)
+	reJSONBlock    = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\}|\\[.*?\\])\\s*```")
+	reNumberedRow  = regexp.MustCompile(`^\s*(\d+)[\.\)\-:]\s+(.+)$`)
+	rePipeTask     = regexp.MustCompile(`(?i)^\s*(?:tarea\s*\d+\s*\|\s*)?(agente|programador|codigo|código|code|script)\s*\|\s*([^|]*?)\s*\|\s*(.+)$`)
+	reScriptInGoal = regexp.MustCompile(`\b([\w.-]+\.(?:py|sh|go|js|ts))\b`)
+	reValidScript  = regexp.MustCompile(`^[\w./-]+\.(?:py|sh|go|js|ts)$`)
 )
 
-// ParseTasksFromLLM extrae tareas desde JSON estricto o, si el modelo responde texto simple, desde lista numerada.
+// ParseTasksFromLLM extrae tareas reales (pipe, JSON o lista numerada), filtra placeholders
+// y genera un plan ejecutable automático si un modelo pequeño no respeta el formato.
 func ParseTasksFromLLM(goal, raw string) *Plan {
 	now := time.Now()
 	plan := &Plan{
@@ -97,6 +102,32 @@ func ParseTasksFromLLM(goal, raw string) *Plan {
 		UpdatedAt: now,
 	}
 
+	// 1. Intentar formato con separador "|" (muy fiable en modelos locales pequeños).
+	var pipeTasks []Task
+	for _, line := range strings.Split(raw, "\n") {
+		if m := rePipeTask.FindStringSubmatch(line); len(m) == 4 {
+			script := cleanScriptField(m[2])
+			title := strings.TrimSpace(m[3])
+			if isPlaceholderText(title) {
+				continue
+			}
+			pipeTasks = append(pipeTasks, Task{
+				ID:     len(pipeTasks) + 1,
+				Title:  title,
+				Role:   m[1],
+				Script: script,
+				Status: "pendiente",
+			})
+		}
+	}
+	if len(pipeTasks) > 0 {
+		plan.Tasks = normalizeTasks(pipeTasks, goal)
+		if !isWeakPlan(plan.Tasks) {
+			return plan
+		}
+	}
+
+	// 2. Intentar JSON estricto.
 	candidates := []string{}
 	if m := reJSONBlock.FindStringSubmatch(raw); len(m) >= 2 {
 		candidates = append(candidates, strings.TrimSpace(m[1]))
@@ -122,18 +153,24 @@ func ParseTasksFromLLM(goal, raw string) *Plan {
 				items = wrapped.Tasks
 			}
 			if len(items) > 0 {
-				plan.Tasks = normalizeTasks(items)
-				return plan
+				normalized := normalizeTasks(items, goal)
+				if len(normalized) > 0 && !isWeakPlan(normalized) {
+					plan.Tasks = normalized
+					return plan
+				}
 			}
 		}
 		var list []Task
 		if err := json.Unmarshal([]byte(cand), &list); err == nil && len(list) > 0 {
-			plan.Tasks = normalizeTasks(list)
-			return plan
+			normalized := normalizeTasks(list, goal)
+			if len(normalized) > 0 && !isWeakPlan(normalized) {
+				plan.Tasks = normalized
+				return plan
+			}
 		}
 	}
 
-	// Respaldo: lista numerada en texto plano ("1. Crear script...", "2. Probar...")
+	// 3. Respaldo: lista numerada en texto plano ("1. Crear script...", "2. Probar...").
 	var parsed []Task
 	for _, line := range strings.Split(raw, "\n") {
 		m := reNumberedRow.FindStringSubmatch(line)
@@ -141,36 +178,72 @@ func ParseTasksFromLLM(goal, raw string) *Plan {
 			continue
 		}
 		title := strings.TrimSpace(m[2])
-		if title == "" {
+		if isPlaceholderText(title) || title == "" {
 			continue
 		}
-		role := inferRole(title)
 		parsed = append(parsed, Task{
 			ID:     len(parsed) + 1,
 			Title:  title,
-			Role:   role,
+			Role:   inferRole(title),
+			Script: extractGoalScript(title),
 			Status: "pendiente",
 		})
 	}
-	if len(parsed) == 0 {
-		parsed = []Task{
+	if len(parsed) > 0 {
+		plan.Tasks = normalizeTasks(parsed, goal)
+		return plan
+	}
+
+	// 4. Respaldo inteligente: si el modelo devolvió texto vacío o placeholders copiados,
+	// armamos un plan real directamente desde el objetivo del usuario.
+	plan.Tasks = buildFallbackPlan(goal)
+	return plan
+}
+
+// BuildFallbackPlan construye un plan concreto cuando el modelo no devuelve tareas válidas.
+func buildFallbackPlan(goal string) []Task {
+	goal = strings.TrimSpace(goal)
+	script := extractGoalScript(goal)
+	if script != "" {
+		return []Task{
 			{
 				ID:     1,
-				Title:  strings.TrimSpace(goal),
-				Role:   inferRole(goal),
+				Title:  fmt.Sprintf("Escribir el código completo de %s para cumplir: %s", script, goal),
+				Role:   "programador",
+				Script: script,
+				Status: "pendiente",
+			},
+			{
+				ID:     2,
+				Title:  fmt.Sprintf("Ejecutar y probar %s dentro del sandbox", script),
+				Role:   "programador",
+				Script: script,
+				Status: "pendiente",
+			},
+			{
+				ID:     3,
+				Title:  fmt.Sprintf("Revisar el resultado de %s y confirmar si hace falta corregir algo", script),
+				Role:   "agente",
 				Status: "pendiente",
 			},
 		}
 	}
-	plan.Tasks = normalizeTasks(parsed)
-	return plan
+	return []Task{
+		{
+			ID:     1,
+			Title:  goal,
+			Role:   inferRole(goal),
+			Status: "pendiente",
+		},
+	}
 }
 
-func normalizeTasks(items []Task) []Task {
+func normalizeTasks(items []Task, goal string) []Task {
+	goalScript := extractGoalScript(goal)
 	out := make([]Task, 0, len(items))
-	for i, t := range items {
+	for _, t := range items {
 		title := strings.TrimSpace(t.Title)
-		if title == "" {
+		if title == "" || isPlaceholderText(title) {
 			continue
 		}
 		role := strings.ToLower(strings.TrimSpace(t.Role))
@@ -182,25 +255,86 @@ func normalizeTasks(items []Task) []Task {
 		default:
 			role = inferRole(title + " " + t.Script)
 		}
+		script := cleanScriptField(t.Script)
+		if script == "" {
+			script = extractGoalScript(title)
+		}
+		if script == "" && role == "programador" && goalScript != "" {
+			script = goalScript
+		}
 		status := strings.ToLower(strings.TrimSpace(t.Status))
 		if status != "en_curso" && status != "ok" && status != "error" {
 			status = "pendiente"
 		}
-		id := t.ID
-		if id <= 0 {
-			id = i + 1
-		}
 		out = append(out, Task{
-			ID:       id,
+			ID:       len(out) + 1,
 			Title:    title,
 			Role:     role,
-			Script:   strings.TrimSpace(t.Script),
+			Script:   script,
 			Status:   status,
 			Attempts: t.Attempts,
 			Result:   strings.TrimSpace(t.Result),
 		})
 	}
 	return out
+}
+
+func isWeakPlan(tasks []Task) bool {
+	if len(tasks) == 0 {
+		return true
+	}
+	for _, t := range tasks {
+		if !isPlaceholderText(t.Title) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlaceholderText(s string) bool {
+	norm := strings.ToLower(strings.TrimSpace(s))
+	if norm == "" {
+		return true
+	}
+	for _, bad := range []string{
+		"descripción breve",
+		"descripcion breve",
+		"agente o programador",
+		"archivo.py opcional",
+		"archivo_o_ninguno",
+		"acción concreta",
+		"accion concreta",
+		"redactar el código concreto",
+		"redactar el codigo concreto",
+		"<titulo>",
+		"<título>",
+	} {
+		if strings.Contains(norm, bad) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanScriptField(raw string) string {
+	s := strings.TrimSpace(raw)
+	lower := strings.ToLower(s)
+	if s == "" || lower == "-" || lower == "ninguno" || lower == "none" || lower == "n/a" || strings.Contains(lower, "opcional") || strings.Contains(s, " ") {
+		return ""
+	}
+	s = strings.Trim(s, "`\"'")
+	if !reValidScript.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+func extractGoalScript(text string) string {
+	m := reScriptInGoal.FindStringSubmatch(text)
+	if len(m) < 2 {
+		return ""
+	}
+	return cleanScriptField(m[1])
 }
 
 func inferRole(text string) string {
