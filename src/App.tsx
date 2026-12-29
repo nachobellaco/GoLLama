@@ -1,0 +1,595 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  Code2,
+  Download,
+  Menu,
+  MessageSquare,
+  Moon,
+  Plus,
+  Sun,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  CapturedWireExchange,
+  ChatBackendMode,
+  ChatMessage,
+  Conversation,
+  GenerationParams,
+  GoProjectConfig,
+  LocalConnectionStatus,
+  WorkspaceView,
+} from './types';
+import { DEFAULT_GO_CONFIG, generateGoProject } from './lib/goProjectGenerator';
+import { downloadProjectZip } from './lib/downloadZip';
+import { probeLocalLlama, streamChatCompletion } from './lib/chatClient';
+import { ChatView } from './components/ChatView';
+import { CodeExplorerView } from './components/CodeExplorerView';
+import { CommandsView } from './components/CommandsView';
+import { InspectorView } from './components/InspectorView';
+
+const STORAGE_KEYS = {
+  conversations: 'gollama_conversations_v1',
+  goConfig: 'gollama_config_v1',
+  customFiles: 'gollama_custom_files_v1',
+  params: 'gollama_params_v1',
+  theme: 'gollama_theme_v1',
+};
+
+const DEFAULT_PARAMS: GenerationParams = {
+  temperature: 0.7,
+  topP: 0.9,
+  maxTokens: 1024,
+  repeatPenalty: 1.1,
+  stream: true,
+  systemPrompt:
+    'Eres un asistente técnico experto en Go, llama.cpp y despliegue de modelos GGUF locales. Responde en español de forma clara y directa.',
+};
+
+function createEmptyConversation(): Conversation {
+  const now = Date.now();
+  return {
+    id: `conv-${now}-${Math.random().toString(36).slice(2, 7)}`,
+    title: 'Nueva conversación',
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+  };
+}
+
+function loadFromStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+const VIEW_META: Record<WorkspaceView, { label: string; breadcrumb: string }> = {
+  chat: { label: 'Chat', breadcrumb: 'Chat' },
+  code: { label: 'Código Go', breadcrumb: 'Código Go' },
+  commands: { label: 'Comandos', breadcrumb: 'Comandos de arranque' },
+  inspector: { label: 'Inspector API', breadcrumb: 'Inspector SSE' },
+};
+
+export default function App() {
+  const [view, setView] = useState<WorkspaceView>('chat');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    const saved = loadFromStorage<string | null>(STORAGE_KEYS.theme, null);
+    return saved !== 'light';
+  });
+
+  const [goConfig, setGoConfig] = useState<GoProjectConfig>(() => ({
+    ...DEFAULT_GO_CONFIG,
+    ...loadFromStorage<Partial<GoProjectConfig>>(STORAGE_KEYS.goConfig, {}),
+  }));
+
+  const [customFiles, setCustomFiles] = useState<Record<string, { content: string; description?: string }>>(() =>
+    loadFromStorage(STORAGE_KEYS.customFiles, {})
+  );
+
+  const [conversations, setConversations] = useState<Conversation[]>(() => {
+    const saved = loadFromStorage<Conversation[]>(STORAGE_KEYS.conversations, []);
+    return saved.length > 0 ? saved : [createEmptyConversation()];
+  });
+  const [activeConvId, setActiveConvId] = useState<string>(() => conversations[0]?.id ?? '');
+
+  const [backend, setBackend] = useState<ChatBackendMode>('gemini');
+  const [geminiModel, setGeminiModel] = useState<'gemini-helium' | 'gemini-3.5-flash-lite'>('gemini-helium');
+  const [localModels, setLocalModels] = useState<string[]>([]);
+  const [localModel, setLocalModel] = useState<string>('');
+  const [localStatus, setLocalStatus] = useState<LocalConnectionStatus>('idle');
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [params, setParams] = useState<GenerationParams>(() => ({
+    ...DEFAULT_PARAMS,
+    ...loadFromStorage<Partial<GenerationParams>>(STORAGE_KEYS.params, {}),
+  }));
+
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [exchanges, setExchanges] = useState<CapturedWireExchange[]>([]);
+  const [zipNotice, setZipNotice] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Sync dark mode class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) root.classList.add('dark');
+    else root.classList.remove('dark');
+    try {
+      localStorage.setItem(STORAGE_KEYS.theme, JSON.stringify(darkMode ? 'dark' : 'light'));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.conversations, JSON.stringify(conversations));
+    } catch {
+      // Ignore
+    }
+  }, [conversations]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.goConfig, JSON.stringify(goConfig));
+    } catch {
+      // Ignore
+    }
+  }, [goConfig]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.customFiles, JSON.stringify(customFiles));
+    } catch {
+      // Ignore
+    }
+  }, [customFiles]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.params, JSON.stringify(params));
+    } catch {
+      // Ignore
+    }
+  }, [params]);
+
+  const generatedFiles = useMemo(
+    () => generateGoProject(goConfig, customFiles),
+    [goConfig, customFiles]
+  );
+
+  const customFilePaths = useMemo(() => new Set(Object.keys(customFiles)), [customFiles]);
+
+  const activeConversation =
+    conversations.find((c) => c.id === activeConvId) ?? conversations[0];
+
+  const handleNewConversation = () => {
+    const fresh = createEmptyConversation();
+    setConversations((prev) => [fresh, ...prev]);
+    setActiveConvId(fresh.id);
+    setView('chat');
+    setSidebarOpen(false);
+  };
+
+  const handleDeleteConversation = (id: string) => {
+    setConversations((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      if (next.length === 0) {
+        const fresh = createEmptyConversation();
+        setActiveConvId(fresh.id);
+        return [fresh];
+      }
+      if (id === activeConvId) {
+        setActiveConvId(next[0].id);
+      }
+      return next;
+    });
+  };
+
+  const handleProbeLocal = async () => {
+    setLocalStatus('checking');
+    setLocalError(null);
+    const res = await probeLocalLlama(goConfig.llamaUrl);
+    if (res.ok) {
+      setLocalStatus('connected');
+      setLocalModels(res.models);
+      if (res.models.length > 0 && !res.models.includes(localModel)) {
+        setLocalModel(res.models[0]);
+      }
+    } else {
+      setLocalStatus('error');
+      setLocalError(res.error ?? 'No se pudo conectar a llama-server.');
+    }
+  };
+
+  const handleSendMessage = async (text: string) => {
+    const convId = activeConversation.id;
+    const now = Date.now();
+    const userMsg: ChatMessage = {
+      id: `u-${now}`,
+      role: 'user',
+      content: text,
+      createdAt: now,
+    };
+    const assistantMsgId = `a-${now + 1}`;
+    const placeholderMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      createdAt: now + 1,
+    };
+
+    const priorMessages = [...activeConversation.messages, userMsg];
+
+    setConversations((prev) =>
+      prev.map((c) => {
+        if (c.id !== convId) return c;
+        const isFirst = c.messages.length === 0;
+        const title = isFirst ? (text.length > 42 ? `${text.slice(0, 42)}...` : text) : c.title;
+        return {
+          ...c,
+          title,
+          updatedAt: now,
+          messages: [...c.messages, userMsg, placeholderMsg],
+        };
+      })
+    );
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setIsStreaming(true);
+
+    try {
+      const result = await streamChatCompletion({
+        backend,
+        llamaUrl: goConfig.llamaUrl,
+        localModel,
+        geminiModel,
+        messages: priorMessages,
+        params,
+        signal: controller.signal,
+        callbacks: {
+          onDelta: (delta) => {
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id !== convId
+                  ? c
+                  : {
+                      ...c,
+                      messages: c.messages.map((m) =>
+                        m.id === assistantMsgId ? { ...m, content: m.content + delta } : m
+                      ),
+                    }
+              )
+            );
+          },
+        },
+      });
+
+      setExchanges((prev) => [result.exchange, ...prev].slice(0, 30));
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id !== convId
+            ? c
+            : {
+                ...c,
+                updatedAt: Date.now(),
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        content: result.fullText,
+                        metrics: {
+                          tokens: result.tokens,
+                          elapsedMs: result.elapsedMs,
+                          ttftMs: result.ttftMs,
+                          tokensPerSec: result.tokensPerSec,
+                          model: result.model,
+                          backend,
+                        },
+                      }
+                    : m
+                ),
+              }
+        )
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      const message =
+        err instanceof Error ? err.message : 'Ocurrió un error al generar la respuesta.';
+      const maybeExchange = (err as { exchange?: CapturedWireExchange }).exchange;
+      if (maybeExchange) {
+        setExchanges((prev) => [maybeExchange, ...prev].slice(0, 30));
+      }
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id !== convId
+            ? c
+            : {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsgId ? { ...m, content: message, error: true } : m
+                ),
+              }
+        )
+      );
+    } finally {
+      setIsStreaming(false);
+      abortRef.current = null;
+    }
+  };
+
+  const handleStopStreaming = () => {
+    abortRef.current?.abort();
+    setIsStreaming(false);
+  };
+
+  const handleDownloadZip = async () => {
+    await downloadProjectZip(generatedFiles, 'gollama');
+    setZipNotice(true);
+    setTimeout(() => setZipNotice(false), 2000);
+  };
+
+  const handleApplyCustomFile = (path: string, content: string, description: string) => {
+    setCustomFiles((prev) => ({
+      ...prev,
+      [path]: { content, description },
+    }));
+  };
+
+  const handleResetCustomFile = (path: string) => {
+    setCustomFiles((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+  };
+
+  const navItems: Array<{ id: WorkspaceView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'chat', label: 'Chat', icon: MessageSquare },
+    { id: 'code', label: 'Código Go', icon: Code2 },
+    { id: 'commands', label: 'Comandos', icon: Terminal },
+    { id: 'inspector', label: 'Inspector API', icon: Activity },
+  ];
+
+  const sidebarContent = (
+    <div className="flex h-full flex-col bg-slate-50 dark:bg-[#0B0F14] border-r border-slate-200 dark:border-[#21262D]">
+      {/* Brand */}
+      <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200 dark:border-[#21262D] shrink-0">
+        <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+          GoLlama
+        </span>
+        <button
+          type="button"
+          onClick={() => setSidebarOpen(false)}
+          aria-label="Cerrar menú lateral"
+          className="lg:hidden p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+        >
+          <X className="w-5 h-5" />
+        </button>
+      </div>
+
+      {/* Primary Navigation */}
+      <nav className="p-3 space-y-1 border-b border-slate-200 dark:border-[#21262D]" aria-label="Navegación principal">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = view === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setView(item.id);
+                setSidebarOpen(false);
+              }}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                active
+                  ? 'bg-[#00ADD8]/12 text-[#007D9C] dark:text-[#56C8E8]'
+                  : 'text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-200/60 dark:hover:bg-[#161B22]'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Conversations list */}
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div className="px-4 pt-3 pb-2 flex items-center justify-between">
+          <span className="text-xs font-medium text-slate-500 dark:text-[#8B949E]">
+            Conversaciones
+          </span>
+          <button
+            type="button"
+            onClick={handleNewConversation}
+            aria-label="Nueva conversación"
+            className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-[#161B22] text-slate-600 dark:text-[#8B949E] hover:text-slate-900 dark:hover:text-white cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
+          {conversations.map((conv) => {
+            const isActive = view === 'chat' && conv.id === activeConversation.id;
+            return (
+              <div
+                key={conv.id}
+                className={`group flex items-center justify-between gap-1 rounded-md px-2.5 py-2 text-xs transition-colors ${
+                  isActive
+                    ? 'bg-slate-200/80 dark:bg-[#161B22] text-slate-900 dark:text-white font-medium'
+                    : 'text-slate-600 dark:text-[#8B949E] hover:bg-slate-200/40 dark:hover:bg-[#161B22]/60 hover:text-slate-900 dark:hover:text-[#E6EDF3]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveConvId(conv.id);
+                    setView('chat');
+                    setSidebarOpen(false);
+                  }}
+                  className="flex-1 text-left truncate cursor-pointer"
+                >
+                  {conv.title}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteConversation(conv.id)}
+                  aria-label="Eliminar conversación"
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 text-slate-400 hover:text-rose-500 transition-opacity cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Footer */}
+      <div className="px-4 py-3 border-t border-slate-200 dark:border-[#21262D] flex items-center justify-between text-xs text-slate-500 dark:text-[#8B949E]">
+        <span>Go 1.22 · llama.cpp</span>
+        <button
+          type="button"
+          onClick={() => setDarkMode((d) => !d)}
+          aria-label={darkMode ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
+          className="p-1.5 rounded-md border border-slate-200 dark:border-[#30363D] hover:bg-slate-200/60 dark:hover:bg-[#161B22] text-slate-700 dark:text-[#C9D1D9] transition-colors cursor-pointer"
+        >
+          {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="h-screen w-screen flex overflow-hidden bg-white dark:bg-[#0D1117] text-slate-900 dark:text-[#E6EDF3]">
+      {/* Desktop sidebar */}
+      <aside className="hidden lg:block w-64 shrink-0 h-full">{sidebarContent}</aside>
+
+      {/* Mobile drawer */}
+      {sidebarOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div className="w-64 h-full shadow-2xl">{sidebarContent}</div>
+          <button
+            type="button"
+            aria-label="Cerrar menú"
+            onClick={() => setSidebarOpen(false)}
+            className="flex-1 bg-black/50"
+          />
+        </div>
+      )}
+
+      {/* Main workspace column */}
+      <div className="flex flex-1 flex-col min-w-0 min-h-0">
+        {/* Single-row top header */}
+        <header className="h-14 shrink-0 px-4 sm:px-6 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-[#21262D] bg-white dark:bg-[#0D1117]">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Abrir navegación"
+              className="lg:hidden p-1.5 -ml-1.5 rounded-md text-slate-600 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22] cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <span className="text-slate-500 dark:text-[#8B949E] whitespace-nowrap hidden sm:inline">
+                GoLlama
+              </span>
+              <span className="text-slate-400 dark:text-[#484F58] hidden sm:inline" aria-hidden="true">
+                /
+              </span>
+              <h1 className="font-semibold text-slate-900 dark:text-white truncate">
+                {VIEW_META[view].breadcrumb}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {view === 'chat' ? (
+              <button
+                type="button"
+                onClick={handleNewConversation}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00ADD8] text-[#041820] text-xs font-semibold hover:bg-[#0099BF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Nuevo chat</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleDownloadZip}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00ADD8] text-[#041820] text-xs font-semibold hover:bg-[#0099BF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{zipNotice ? 'Descargado' : 'Descargar proyecto'}</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Active view */}
+        <main className="flex flex-1 min-h-0 overflow-hidden">
+          {view === 'chat' && (
+            <ChatView
+              conversation={activeConversation}
+              backend={backend}
+              onChangeBackend={setBackend}
+              llamaUrl={goConfig.llamaUrl}
+              onChangeLlamaUrl={(url) => setGoConfig((prev) => ({ ...prev, llamaUrl: url }))}
+              localStatus={localStatus}
+              localError={localError}
+              localModels={localModels}
+              localModel={localModel}
+              onChangeLocalModel={setLocalModel}
+              onProbeLocal={handleProbeLocal}
+              geminiModel={geminiModel}
+              onChangeGeminiModel={setGeminiModel}
+              params={params}
+              onChangeParams={setParams}
+              isStreaming={isStreaming}
+              onSendMessage={handleSendMessage}
+              onStopStreaming={handleStopStreaming}
+              onNavigate={setView}
+            />
+          )}
+
+          {view === 'code' && (
+            <CodeExplorerView
+              config={goConfig}
+              onChangeConfig={setGoConfig}
+              files={generatedFiles}
+              customFilePaths={customFilePaths}
+              onApplyCustomFile={handleApplyCustomFile}
+              onResetCustomFile={handleResetCustomFile}
+              onDownloadZip={handleDownloadZip}
+            />
+          )}
+
+          {view === 'commands' && (
+            <CommandsView config={goConfig} onChangeConfig={setGoConfig} />
+          )}
+
+          {view === 'inspector' && (
+            <InspectorView
+              exchanges={exchanges}
+              llamaUrl={goConfig.llamaUrl}
+              onNavigate={setView}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

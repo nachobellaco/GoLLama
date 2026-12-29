@@ -1,0 +1,6 @@
+{
+  "name": "GoLlama",
+  "description": "Estudio y generador de chat con IA local en Go conectado a llama.cpp, con chat en vivo, explorador de código descargable, comandos de arranque e inspector SSE.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
