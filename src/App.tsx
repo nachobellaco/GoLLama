@@ -25,12 +25,14 @@ import {
   MemoryEntry,
   PendingMemoryProposal,
   ProfileSettings,
+  WebSource,
   WorkspaceView,
 } from './types';
 import { DEFAULT_GO_CONFIG, generateGoProject } from './lib/goProjectGenerator';
 import { downloadProjectZip } from './lib/downloadZip';
-import { probeLocalLlama, streamChatCompletion } from './lib/chatClient';
+import { fetchWebPage, probeLocalLlama, searchWeb, streamChatCompletion } from './lib/chatClient';
 import { formatMemoriesForSystemPrompt } from './lib/memoryUtils';
+import { ALL_ENABLED_TOOLS, DEFAULT_ENABLED_TOOLS_CHARLA } from './lib/catalog';
 import { ChatView } from './components/ChatView';
 import { MemoryView } from './components/MemoryView';
 import { CodeExplorerView } from './components/CodeExplorerView';
@@ -58,6 +60,7 @@ const DEFAULT_PROFILES: Record<ChatProfileId, ProfileSettings> = {
     maxTokens: 1024,
     repeatPenalty: 1.1,
     enableTools: true,
+    enabledTools: { ...DEFAULT_ENABLED_TOOLS_CHARLA },
     systemPrompt:
       'Eres un asistente local amable, claro y directo. Responde siempre en español. Si hay hechos confirmados del usuario en memoria, úsalos exactamente sin inventar datos distintos.',
   },
@@ -70,6 +73,7 @@ const DEFAULT_PROFILES: Record<ChatProfileId, ProfileSettings> = {
     maxTokens: 2048,
     repeatPenalty: 1.05,
     enableTools: true,
+    enabledTools: { ...ALL_ENABLED_TOOLS },
     systemPrompt:
       'Eres un ingeniero de software senior experto en Go, llama.cpp y arquitectura limpia. Responde en español con código completo, idiomático, seguro y sin rodeos. Explica solo lo esencial y evita repetir errores guardados en memoria.',
   },
@@ -82,8 +86,9 @@ const DEFAULT_PROFILES: Record<ChatProfileId, ProfileSettings> = {
     maxTokens: 2048,
     repeatPenalty: 1.1,
     enableTools: true,
+    enabledTools: { ...ALL_ENABLED_TOOLS },
     systemPrompt:
-      'Eres un agente técnico preciso y metódico. Responde en español en pasos breves y accionables. Verifica siempre la memoria antes de responder, propón guardar errores con solución usando guardar_error cuando corresponda (nunca sin confirmación del usuario) y jamás inventes hechos ni resultados.',
+      'Eres un agente técnico preciso y metódico. Responde en español en pasos breves y accionables. Verifica la memoria cuando corresponda, usa buscar_web o leer_pagina si el usuario pide datos externos o una URL, propón guardar errores con solución usando guardar_error (nunca sin confirmación del usuario) y jamás inventes hechos ni resultados.',
   },
 };
 
@@ -94,6 +99,8 @@ const DEFAULT_PARAMS: GenerationParams = {
   repeatPenalty: DEFAULT_PROFILES.charla.repeatPenalty,
   stream: true,
   useMemory: true,
+  useWebSearch: false,
+  enabledTools: { ...DEFAULT_ENABLED_TOOLS_CHARLA },
   systemPrompt: DEFAULT_PROFILES.charla.systemPrompt,
 };
 
@@ -167,10 +174,17 @@ export default function App() {
     const saved = loadFromStorage<ChatProfileId>(STORAGE_KEYS.activeProfile, 'charla');
     return saved === 'programador' || saved === 'agente' ? saved : 'charla';
   });
-  const [params, setParams] = useState<GenerationParams>(() => ({
-    ...DEFAULT_PARAMS,
-    ...loadFromStorage<Partial<GenerationParams>>(STORAGE_KEYS.params, {}),
-  }));
+  const [params, setParams] = useState<GenerationParams>(() => {
+    const saved = loadFromStorage<Partial<GenerationParams>>(STORAGE_KEYS.params, {});
+    return {
+      ...DEFAULT_PARAMS,
+      ...saved,
+      enabledTools: {
+        ...DEFAULT_ENABLED_TOOLS_CHARLA,
+        ...(saved.enabledTools ?? {}),
+      },
+    };
+  });
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [exchanges, setExchanges] = useState<CapturedWireExchange[]>([]);
@@ -253,12 +267,15 @@ export default function App() {
         maxTokens: next.maxTokens,
         repeatPenalty: next.repeatPenalty,
         systemPrompt: next.systemPrompt,
+        enableTools: next.enabledTools.guardar_error || next.enabledTools.buscar_errores,
+        enabledTools: { ...next.enabledTools },
       },
     }));
   };
 
   const handleChangeProfile = (nextId: ChatProfileId) => {
     const target = profiles[nextId];
+    const nextTools = target.enabledTools ?? DEFAULT_PROFILES[nextId].enabledTools ?? DEFAULT_ENABLED_TOOLS_CHARLA;
     setActiveProfile(nextId);
     setParams((prev) => ({
       ...prev,
@@ -267,6 +284,9 @@ export default function App() {
       maxTokens: target.maxTokens,
       repeatPenalty: target.repeatPenalty,
       systemPrompt: target.systemPrompt,
+      enabledTools: { ...nextTools },
+      useMemory: nextTools.guardar_error || nextTools.buscar_errores,
+      useWebSearch: nextTools.buscar_web || nextTools.leer_pagina,
     }));
     if (target.model) {
       setLocalModel(target.model);
@@ -275,12 +295,12 @@ export default function App() {
 
   const handleResetToCharla = () => {
     setProfiles({
-      charla: { ...DEFAULT_PROFILES.charla },
-      programador: { ...DEFAULT_PROFILES.programador },
-      agente: { ...DEFAULT_PROFILES.agente },
+      charla: { ...DEFAULT_PROFILES.charla, enabledTools: { ...DEFAULT_ENABLED_TOOLS_CHARLA } },
+      programador: { ...DEFAULT_PROFILES.programador, enabledTools: { ...ALL_ENABLED_TOOLS } },
+      agente: { ...DEFAULT_PROFILES.agente, enabledTools: { ...ALL_ENABLED_TOOLS } },
     });
     setActiveProfile('charla');
-    setParams({ ...DEFAULT_PARAMS });
+    setParams({ ...DEFAULT_PARAMS, enabledTools: { ...DEFAULT_ENABLED_TOOLS_CHARLA } });
   };
 
   const generatedFiles = useMemo(
@@ -370,8 +390,63 @@ export default function App() {
     setIsStreaming(true);
 
     try {
+      const trimmed = text.trim();
+      let requestMessages = priorMessages;
+      let gatheredSources: WebSource[] = [];
+
+      if (backend === 'local') {
+        if (/^\/buscar\s+/i.test(trimmed)) {
+          const query = trimmed.replace(/^\/buscar\s+/i, '').trim();
+          const results = await searchWeb(query, 5);
+          gatheredSources = results.map((r) => ({ title: r.title, url: r.url }));
+          const formatted =
+            results.length === 0
+              ? `Búsqueda web para "${query}": no se encontraron resultados.`
+              : `Resultados de búsqueda web para "${query}":\n` +
+                results
+                  .map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}\n   Resumen: ${r.snippet}`)
+                  .join('\n');
+          requestMessages = [
+            ...activeConversation.messages,
+            { ...userMsg, content: `Pregunta del usuario: ${query}\n\n${formatted}\n\nUsa estos datos para responder con precisión.` },
+          ];
+        } else if (/^\/web\s+/i.test(trimmed)) {
+          const rest = trimmed.replace(/^\/web\s+/i, '').trim();
+          const spaceIdx = rest.indexOf(' ');
+          const targetUrl = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
+          const question =
+            spaceIdx === -1 || !rest.slice(spaceIdx + 1).trim()
+              ? 'Resume los datos principales de esta página en español.'
+              : rest.slice(spaceIdx + 1).trim();
+          const page = await fetchWebPage(targetUrl);
+          gatheredSources = [{ title: page.title || page.url, url: page.url }];
+          requestMessages = [
+            ...activeConversation.messages,
+            {
+              ...userMsg,
+              content: `Indicación del usuario: ${question}\n\nContenido extraído de ${page.url}:\n\n${page.text}\n\nResponde basándote en el texto anterior.`,
+            },
+          ];
+        } else if (params.enabledTools.buscar_web) {
+          const results = await searchWeb(trimmed, 5);
+          if (results.length > 0) {
+            gatheredSources = results.map((r) => ({ title: r.title, url: r.url }));
+            const formatted = results
+              .map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}\n   Resumen: ${r.snippet}`)
+              .join('\n');
+            requestMessages = [
+              ...activeConversation.messages,
+              {
+                ...userMsg,
+                content: `${text}\n\nResultados de búsqueda web:\n${formatted}\n\nUsa estos datos si son relevantes y cita las fuentes.`,
+              },
+            ];
+          }
+        }
+      }
+
       const memorySuffix =
-        params.useMemory && memories.length > 0
+        params.enabledTools.buscar_errores && memories.length > 0
           ? formatMemoriesForSystemPrompt(memories, text)
           : '';
       const effectiveParams: GenerationParams = memorySuffix
@@ -383,7 +458,7 @@ export default function App() {
         llamaUrl: goConfig.llamaUrl,
         localModel,
         geminiModel,
-        messages: priorMessages,
+        messages: requestMessages,
         params: effectiveParams,
         signal: controller.signal,
         callbacks: {
@@ -404,6 +479,8 @@ export default function App() {
         },
       });
 
+      const finalSources = result.sources && result.sources.length > 0 ? result.sources : gatheredSources;
+
       setExchanges((prev) => [result.exchange, ...prev].slice(0, 30));
 
       setConversations((prev) =>
@@ -418,6 +495,7 @@ export default function App() {
                     ? {
                         ...m,
                         content: result.fullText,
+                        sources: finalSources.length > 0 ? finalSources : undefined,
                         metrics: {
                           tokens: result.tokens,
                           elapsedMs: result.elapsedMs,
@@ -435,7 +513,7 @@ export default function App() {
 
       // Ask backend whether this turn contains a reusable error+solution.
       // Never auto-save: only open a confirmation card for the user.
-      if (params.useMemory && result.fullText.trim().length > 20) {
+      if (params.enabledTools.guardar_error && result.fullText.trim().length > 20) {
         fetch('/api/memory/suggest', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -811,7 +889,17 @@ export default function App() {
             <MemoryView
               entries={memories}
               useMemory={params.useMemory}
-              onToggleUseMemory={(next) => setParams((prev) => ({ ...prev, useMemory: next }))}
+              onToggleUseMemory={(next) =>
+                handleChangeParams({
+                  ...params,
+                  useMemory: next,
+                  enabledTools: {
+                    ...params.enabledTools,
+                    guardar_error: next,
+                    buscar_errores: next,
+                  },
+                })
+              }
               onAddEntry={handleAddMemory}
               onDeleteEntry={handleDeleteMemory}
               onImportEntries={handleImportMemories}

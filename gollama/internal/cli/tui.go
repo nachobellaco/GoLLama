@@ -12,6 +12,7 @@ import (
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/memory"
+	"github.com/usuario/gollama/internal/websearch"
 )
 
 type saveErrorArgs struct {
@@ -25,15 +26,23 @@ type searchErrorArgs struct {
 	Query string `json:"consulta"`
 }
 
-// Run inicia una sesión de chat interactiva con perfiles (.env) y memoria con confirmación.
+type searchWebArgs struct {
+	Query      string `json:"consulta"`
+	MaxResults int    `json:"max_resultados"`
+}
+
+type fetchWebArgs struct {
+	URL string `json:"url"`
+}
+
+// Run inicia una sesión de chat interactiva con perfiles (.env), búsqueda web y memoria con confirmación.
 func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *memory.Store) error {
 	reader := bufio.NewReader(os.Stdin)
 	history := []llama.Message{}
 
 	fmt.Printf("GoLlama CLI conectado a %s\n", cfg.LlamaURL)
 	printActiveProfile(cfg)
-	fmt.Println("Comandos: /perfil [charla|programador|agente], /recargar, /restablecer")
-	fmt.Println("          /memoria, /guardar [nota], /olvidar <id>, /models, /reset, /salir")
+	fmt.Println("Escribe /ayuda para ver todos los comandos o /herramientas para activar/desactivar funciones y ahorrar tokens.")
 	fmt.Println(strings.Repeat("-", 64))
 
 	for {
@@ -52,6 +61,24 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		case prompt == "/salir" || prompt == "/exit" || prompt == "/quit":
 			fmt.Println("Sesión cerrada.")
 			return nil
+
+		case prompt == "/ayuda" || prompt == "/help" || prompt == "/comandos" || prompt == "/?":
+			printHelpMenu()
+			continue
+
+		case prompt == "/herramientas" || prompt == "/tools":
+			manageToolsMenu(reader, cfg)
+			continue
+
+		case strings.HasPrefix(prompt, "/herramientas ") || strings.HasPrefix(prompt, "/tools "):
+			rest := prompt
+			if strings.HasPrefix(rest, "/herramientas ") {
+				rest = strings.TrimPrefix(rest, "/herramientas ")
+			} else {
+				rest = strings.TrimPrefix(rest, "/tools ")
+			}
+			handleToolsCommand(cfg, strings.TrimSpace(rest))
+			continue
 
 		case prompt == "/reset":
 			history = nil
@@ -153,7 +180,55 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		}
 
 		active = cfg.ActiveProfile()
-		history = append(history, llama.Message{Role: "user", Content: prompt})
+		userPrompt := prompt
+		forceNoTools := false
+
+		if strings.HasPrefix(prompt, "/buscar ") {
+			query := strings.TrimSpace(strings.TrimPrefix(prompt, "/buscar "))
+			if query == "" {
+				fmt.Println("Uso: /buscar <consulta>")
+				continue
+			}
+			fmt.Printf("Buscando en web: %q...\n", query)
+			results, err := websearch.Search(ctx, query, cfg.WebMaxResults)
+			if err != nil {
+				fmt.Printf("Error en búsqueda web: %v\n", err)
+				continue
+			}
+			if len(results) == 0 {
+				fmt.Println("No se encontraron resultados.")
+				continue
+			}
+			fmt.Printf("Fuentes (%d):\n", len(results))
+			for i, r := range results {
+				fmt.Printf("  %d. %s — %s\n", i+1, r.Title, r.URL)
+			}
+			userPrompt = fmt.Sprintf("Pregunta del usuario: %s\n\n%s", query, websearch.FormatResultsForPrompt(query, results))
+			forceNoTools = true
+		} else if strings.HasPrefix(prompt, "/web ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web "))
+			parts := strings.SplitN(rest, " ", 2)
+			targetURL := strings.TrimSpace(parts[0])
+			question := "Resume los datos principales de esta página en español."
+			if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+				question = strings.TrimSpace(parts[1])
+			}
+			fmt.Printf("Consultando página: %s...\n", targetURL)
+			page, err := websearch.FetchURL(ctx, targetURL, 4000)
+			if err != nil {
+				fmt.Printf("Error leyendo la página: %v\n", err)
+				continue
+			}
+			if page.Title != "" {
+				fmt.Printf("Página: %s (%s)\n", page.Title, page.URL)
+			} else {
+				fmt.Printf("Página: %s\n", page.URL)
+			}
+			userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, websearch.FormatPageForPrompt(page))
+			forceNoTools = true
+		}
+
+		history = append(history, llama.Message{Role: "user", Content: userPrompt})
 
 		sysText := active.SystemText + mem.FormatSystemBlock(prompt, 8)
 		reqMsgs := make([]llama.Message, 0, len(history)+1)
@@ -161,8 +236,9 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		reqMsgs = append(reqMsgs, history...)
 
 		var tools []llama.Tool
-		if active.EnableTools {
-			tools = llama.MemoryTools()
+		if !forceNoTools {
+			t := active.Tools
+			tools = llama.ToolsFromNames(t.SaveError, t.SearchMemory, t.WebSearch, t.FetchURL)
 		}
 
 		start := time.Now()
@@ -208,6 +284,10 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 				var toolOutput string
 				switch tc.Function.Name {
 				case "buscar_errores":
+					if !active.Tools.SearchMemory {
+						toolOutput = "Herramienta buscar_errores desactivada por el usuario."
+						break
+					}
 					var args searchErrorArgs
 					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 					found := mem.Search(args.Query, 5)
@@ -215,6 +295,10 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 					toolOutput = string(raw)
 
 				case "guardar_error":
+					if !active.Tools.SaveError {
+						toolOutput = "Herramienta guardar_error desactivada por el usuario."
+						break
+					}
 					var args saveErrorArgs
 					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 						toolOutput = "Argumentos inválidos para guardar_error."
@@ -231,6 +315,43 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 					} else {
 						fmt.Println("Guardado cancelado.")
 						toolOutput = "El usuario canceló el guardado en memoria."
+					}
+
+				case "buscar_web":
+					if !active.Tools.WebSearch {
+						toolOutput = "Herramienta buscar_web desactivada por el usuario."
+						break
+					}
+					var args searchWebArgs
+					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+					maxRes := args.MaxResults
+					if maxRes <= 0 {
+						maxRes = cfg.WebMaxResults
+					}
+					fmt.Printf("[herramienta buscar_web: %q]\n", args.Query)
+					results, err := websearch.Search(ctx, args.Query, maxRes)
+					if err != nil {
+						toolOutput = fmt.Sprintf("Error buscando en la web: %v", err)
+					} else {
+						for i, r := range results {
+							fmt.Printf("  %d. %s — %s\n", i+1, r.Title, r.URL)
+						}
+						toolOutput = websearch.FormatResultsForPrompt(args.Query, results)
+					}
+
+				case "leer_pagina":
+					if !active.Tools.FetchURL {
+						toolOutput = "Herramienta leer_pagina desactivada por el usuario."
+						break
+					}
+					var args fetchWebArgs
+					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+					fmt.Printf("[herramienta leer_pagina: %s]\n", args.URL)
+					page, err := websearch.FetchURL(ctx, args.URL, 4000)
+					if err != nil {
+						toolOutput = fmt.Sprintf("Error leyendo la página: %v", err)
+					} else {
+						toolOutput = websearch.FormatPageForPrompt(page)
 					}
 
 				default:
@@ -253,8 +374,146 @@ func printActiveProfile(cfg *config.Config) {
 	if model == "" {
 		model = "(por defecto de llama-server)"
 	}
-	fmt.Printf("Perfil: %s | modelo: %s | temp: %.2f | top_p: %.2f | max_tokens: %d | repeat: %.2f | tools: %v\n",
-		p.Label, model, p.Temperature, p.TopP, p.MaxTokens, p.RepeatPenalty, p.EnableTools)
+	activeTools := llama.ToolsFromNames(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL)
+	tokEst := llama.EstimateToolTokens(activeTools)
+	fmt.Printf("Perfil: %s | modelo: %s | temp: %.2f | top_p: %.2f | max_tokens: %d | repeat: %.2f | herramientas: %d/4 (~%d tok/turno)\n",
+		p.Label, model, p.Temperature, p.TopP, p.MaxTokens, p.RepeatPenalty, p.ActiveToolsCount(), tokEst)
+}
+
+func printHelpMenu() {
+	fmt.Println("\n=== MENÚ DE COMANDOS DE GOLLAMA ===")
+	fmt.Println("\n[Herramientas y Web]")
+	fmt.Println("  /herramientas              Abre el menú para activar/desactivar herramientas y ahorrar tokens.")
+	fmt.Println("  /herramientas on <n|todas> Activa una herramienta (1-4 o nombre) o todas.")
+	fmt.Println("  /herramientas off <n|todas>Desactiva una herramienta (1-4 o nombre) o todas.")
+	fmt.Println("  /buscar <consulta>         Busca en internet (sin API key) y responde con las fuentes.")
+	fmt.Println("                             Ej: /buscar precio actual del euro en dolares")
+	fmt.Println("  /web <url> [pregunta]      Lee una página pública http/https y responde sobre su contenido.")
+	fmt.Println("                             Ej: /web https://go.dev/doc/ que novedades trae")
+
+	fmt.Println("\n[Memoria (siempre pide confirmación)]")
+	fmt.Println("  /memoria                   Lista los hechos y errores guardados en data/errors_memory.json.")
+	fmt.Println("  /guardar <nota>            Guarda un dato rápido pidiendo confirmación [s/N].")
+	fmt.Println("                             Ej: /guardar mi perro se llama pluto")
+	fmt.Println("  /guardar                   Asistente paso a paso para guardar un error y su solución.")
+	fmt.Println("  /olvidar <id>              Elimina una entrada guardada usando el ID que muestra /memoria.")
+
+	fmt.Println("\n[Perfiles y .env]")
+	fmt.Println("  /perfil                    Muestra los ajustes del perfil activo y su consumo de herramientas.")
+	fmt.Println("  /perfil charla             Modo conversación general (ligero, web off por defecto).")
+	fmt.Println("  /perfil programador        Modo código (temperatura baja, respuestas técnicas).")
+	fmt.Println("  /perfil agente             Modo preciso con pasos accionables y herramientas activas.")
+	fmt.Println("  /recargar                  Relee el archivo .env al instante sin reiniciar GoLlama.")
+	fmt.Println("  /restablecer               Vuelve a los valores iniciales de fábrica y activa charla.")
+
+	fmt.Println("\n[Sesión y modelo]")
+	fmt.Println("  /models                    Lista los modelos cargados en llama-server.")
+	fmt.Println("  /reset                     Borra el historial de la charla actual (conserva memoria y perfil).")
+	fmt.Println("  /ayuda                     Muestra este menú (alias: /help, /comandos, /?).")
+	fmt.Println("  /salir                     Cierra la aplicación (alias: /exit, /quit).")
+	fmt.Println("\nConsejo: desactivar herramientas innecesarias ahorra tokens en cada mensaje.")
+	fmt.Println("Los comandos /buscar y /web funcionan aunque las herramientas automáticas estén desactivadas.")
+}
+
+func printToolsStatus(cfg *config.Config) {
+	p := cfg.ActiveProfile()
+	allTools := llama.ToolsFromNames(true, true, true, true)
+	activeTools := llama.ToolsFromNames(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL)
+	fullCost := llama.EstimateToolTokens(allTools)
+	activeCost := llama.EstimateToolTokens(activeTools)
+	saved := max(0, fullCost-activeCost)
+
+	items := []struct {
+		num   int
+		key   string
+		on    bool
+		desc  string
+		cost  int
+	}{
+		{1, "guardar_error", p.Tools.SaveError, "Proponer guardar errores/notas (pide confirmación)", llama.EstimateToolTokens(llama.ToolsFromNames(true, false, false, false))},
+		{2, "buscar_errores", p.Tools.SearchMemory, "Buscar en memoria antes de responder", llama.EstimateToolTokens(llama.ToolsFromNames(false, true, false, false))},
+		{3, "buscar_web", p.Tools.WebSearch, "Permitir búsquedas automáticas en internet", llama.EstimateToolTokens(llama.ToolsFromNames(false, false, true, false))},
+		{4, "leer_pagina", p.Tools.FetchURL, "Permitir leer una URL pública indicada", llama.EstimateToolTokens(llama.ToolsFromNames(false, false, false, true))},
+	}
+
+	fmt.Printf("\n=== HERRAMIENTAS (%s) ===\n", p.Label)
+	for _, it := range items {
+		state := "OFF"
+		if it.on {
+			state = "ON "
+		}
+		fmt.Printf("  [%d] [%s] %-15s (~%d tok) - %s\n", it.num, state, it.key, it.cost, it.desc)
+	}
+	fmt.Printf("\nActivas: %d/4 · Costo aprox.: ~%d tok/turno · Ahorro: ~%d tok/turno\n",
+		p.ActiveToolsCount(), activeCost, saved)
+}
+
+func manageToolsMenu(reader *bufio.Reader, cfg *config.Config) {
+	for {
+		printToolsStatus(cfg)
+		fmt.Print("Escribe 1-4 para alternar, [t] todas ON, [n] todas OFF, o Enter para volver: ")
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		choice := strings.ToLower(strings.TrimSpace(line))
+		if choice == "" || choice == "q" || choice == "salir" {
+			fmt.Println("Listo. Ajustes de herramientas guardados para esta sesión.")
+			return
+		}
+		switch choice {
+		case "t", "todas", "all", "on":
+			cfg.SetAllTools(true)
+			fmt.Println("Todas las herramientas activadas.")
+		case "n", "ninguna", "none", "off":
+			cfg.SetAllTools(false)
+			fmt.Println("Todas las herramientas desactivadas (máximo ahorro de tokens).")
+		case "1", "2", "3", "4":
+			p := cfg.ActiveProfile()
+			var current bool
+			switch choice {
+			case "1":
+				current = p.Tools.SaveError
+			case "2":
+				current = p.Tools.SearchMemory
+			case "3":
+				current = p.Tools.WebSearch
+			case "4":
+				current = p.Tools.FetchURL
+			}
+			cfg.SetTool(choice, !current)
+		default:
+			if norm, ok := config.NormalizeToolName(choice); ok {
+				p := cfg.ActiveProfile()
+				current := map[string]bool{
+					"guardar_error":  p.Tools.SaveError,
+					"buscar_errores": p.Tools.SearchMemory,
+					"buscar_web":     p.Tools.WebSearch,
+					"leer_pagina":    p.Tools.FetchURL,
+				}[norm]
+				cfg.SetTool(norm, !current)
+			} else {
+				fmt.Println("Opción no válida. Usa 1-4, t, n o Enter.")
+			}
+		}
+	}
+}
+
+func handleToolsCommand(cfg *config.Config, rest string) {
+	parts := strings.Fields(strings.ToLower(rest))
+	if len(parts) < 2 || (parts[0] != "on" && parts[0] != "off") {
+		fmt.Println("Uso: /herramientas | /herramientas on <1-4|nombre|todas> | /herramientas off <1-4|nombre|todas>")
+		return
+	}
+	enable := parts[0] == "on"
+	target := parts[1]
+	if target == "todas" || target == "all" {
+		cfg.SetAllTools(enable)
+	} else if !cfg.SetTool(target, enable) {
+		fmt.Println("Herramienta no válida. Usa 1-4, guardar_error, buscar_errores, buscar_web, leer_pagina o todas.")
+		return
+	}
+	printToolsStatus(cfg)
 }
 
 func confirmSave(reader *bufio.Reader, args saveErrorArgs) bool {

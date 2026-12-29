@@ -143,6 +143,79 @@ func MemoryTools() []Tool {
 	}
 }
 
+// WebTools declara las herramientas para buscar datos en la web o leer una URL indicada.
+func WebTools() []Tool {
+	return []Tool{
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "buscar_web",
+				Description: "Busca información actualizada en internet usando palabras clave. Úsala solo cuando el usuario pida datos recientes, precios, noticias o verificar hechos externos.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"consulta": map[string]any{"type": "string", "description": "Términos de búsqueda claros y concretos"},
+						"max_resultados": map[string]any{
+							"type":        "integer",
+							"description": "Cantidad máxima de resultados (1 a 8)",
+						},
+					},
+					"required": []string{"consulta"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "leer_pagina",
+				Description: "Descarga y extrae el texto principal de una URL pública http/https que indique el usuario o aparezca en una búsqueda.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"url": map[string]any{"type": "string", "description": "URL completa con http:// o https://"},
+					},
+					"required": []string{"url"},
+				},
+			},
+		},
+	}
+}
+
+// AvailableTools combina herramientas de memoria y web según el perfil activo.
+func AvailableTools(enableMemory, enableWeb bool) []Tool {
+	return ToolsFromNames(enableMemory, enableMemory, enableWeb, enableWeb)
+}
+
+// ToolsFromNames devuelve únicamente las herramientas activadas de forma individual para ahorrar tokens.
+func ToolsFromNames(saveError, searchMemory, webSearch, fetchURL bool) []Tool {
+	var tools []Tool
+	if saveError {
+		tools = append(tools, MemoryTools()[0])
+	}
+	if searchMemory {
+		tools = append(tools, MemoryTools()[1])
+	}
+	if webSearch {
+		tools = append(tools, WebTools()[0])
+	}
+	if fetchURL {
+		tools = append(tools, WebTools()[1])
+	}
+	return tools
+}
+
+// EstimateToolTokens estima cuántos tokens ocupa la definición de herramientas en cada turno.
+func EstimateToolTokens(tools []Tool) int {
+	if len(tools) == 0 {
+		return 0
+	}
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return 0
+	}
+	return max(1, (len(raw)+3)/4)
+}
+
 // Client se comunica por HTTP con una instancia local de llama-server.
 type Client struct {
 	baseURL string

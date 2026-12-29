@@ -14,6 +14,7 @@ import (
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/store"
+	"github.com/usuario/gollama/internal/websearch"
 )
 
 type Server struct {
@@ -39,11 +40,14 @@ func New(cfg *config.Config, client *llama.Client, st *store.Store, mem *memory.
 	mux.HandleFunc("GET /api/profiles", s.handleGetProfiles)
 	mux.HandleFunc("POST /api/profile/reload", s.handleReloadEnv)
 	mux.HandleFunc("POST /api/profile/reset", s.handleResetProfiles)
+	mux.HandleFunc("POST /api/tools", s.handleUpdateTools)
 	mux.HandleFunc("GET /api/conversations", s.handleListConversations)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleDeleteConversation)
 	mux.HandleFunc("GET /api/memory", s.handleListMemory)
 	mux.HandleFunc("POST /api/memory", s.handleSaveMemory)
 	mux.HandleFunc("DELETE /api/memory/{id}", s.handleDeleteMemory)
+	mux.HandleFunc("GET /api/web/search", s.handleWebSearch)
+	mux.HandleFunc("POST /api/web/fetch", s.handleWebFetch)
 	mux.HandleFunc("POST /api/chat", s.handleChat)
 
 	if webFS != nil {
@@ -65,23 +69,61 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		errText = llamaErr.Error()
 	}
 	active := s.cfg.ActiveProfile()
+	activeTools := llama.ToolsFromNames(active.Tools.SaveError, active.Tools.SearchMemory, active.Tools.WebSearch, active.Tools.FetchURL)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      status,
-		"llama_url":   s.cfg.LlamaURL,
-		"llama_error": errText,
-		"memory_len":  len(s.memory.List()),
-		"profile":     active.Name,
-		"model":       active.Model,
-		"env_loaded":  s.cfg.EnvLoaded,
+		"status":                status,
+		"llama_url":             s.cfg.LlamaURL,
+		"llama_error":           errText,
+		"memory_len":            len(s.memory.List()),
+		"profile":               active.Name,
+		"model":                 active.Model,
+		"env_loaded":            s.cfg.EnvLoaded,
+		"tools":                 active.Tools,
+		"estimated_tool_tokens": llama.EstimateToolTokens(activeTools),
 	})
 }
 
 func (s *Server) handleGetProfiles(w http.ResponseWriter, _ *http.Request) {
+	active := s.cfg.ActiveProfile()
+	activeTools := llama.ToolsFromNames(active.Tools.SaveError, active.Tools.SearchMemory, active.Tools.WebSearch, active.Tools.FetchURL)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"active":     s.cfg.Profile,
-		"env_file":   s.cfg.EnvFile,
-		"env_loaded": s.cfg.EnvLoaded,
-		"profiles":   s.cfg.Profiles,
+		"active":                s.cfg.Profile,
+		"env_file":              s.cfg.EnvFile,
+		"env_loaded":            s.cfg.EnvLoaded,
+		"profiles":              s.cfg.Profiles,
+		"tools":                 active.Tools,
+		"estimated_tool_tokens": llama.EstimateToolTokens(activeTools),
+	})
+}
+
+func (s *Server) handleUpdateTools(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Profile string `json:"profile"`
+		Tool    string `json:"tool"`
+		Enabled *bool  `json:"enabled"`
+		All     *bool  `json:"all"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON inválido"})
+		return
+	}
+	if in.Profile != "" {
+		s.cfg.SetProfile(in.Profile)
+	}
+	if in.All != nil {
+		s.cfg.SetAllTools(*in.All)
+	} else if in.Tool != "" && in.Enabled != nil {
+		if !s.cfg.SetTool(in.Tool, *in.Enabled) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "herramienta no válida"})
+			return
+		}
+	}
+	active := s.cfg.ActiveProfile()
+	activeTools := llama.ToolsFromNames(active.Tools.SaveError, active.Tools.SearchMemory, active.Tools.WebSearch, active.Tools.FetchURL)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"profile":               active.Name,
+		"tools":                 active.Tools,
+		"estimated_tool_tokens": llama.EstimateToolTokens(activeTools),
 	})
 }
 
@@ -167,16 +209,48 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+func (s *Server) handleWebSearch(w http.ResponseWriter, r *http.Request) {
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	if query == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "falta el parámetro q"})
+		return
+	}
+	results, err := websearch.Search(r.Context(), query, s.cfg.WebMaxResults)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"query": query, "results": results})
+}
+
+func (s *Server) handleWebFetch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON inválido"})
+		return
+	}
+	page, err := websearch.FetchURL(r.Context(), in.URL, 4000)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
 type chatPayload struct {
-	ConversationID string   `json:"conversation_id"`
-	Profile        string   `json:"profile"`
-	Message        string   `json:"message"`
-	SystemPrompt   string   `json:"system_prompt"`
-	Model          string   `json:"model"`
-	Temperature    *float64 `json:"temperature"`
-	TopP           *float64 `json:"top_p"`
-	MaxTokens      *int     `json:"max_tokens"`
-	RepeatPenalty  *float64 `json:"repeat_penalty"`
+	ConversationID string          `json:"conversation_id"`
+	Profile        string          `json:"profile"`
+	Message        string          `json:"message"`
+	SystemPrompt   string          `json:"system_prompt"`
+	Model          string          `json:"model"`
+	Temperature    *float64        `json:"temperature"`
+	TopP           *float64        `json:"top_p"`
+	MaxTokens      *int            `json:"max_tokens"`
+	RepeatPenalty  *float64        `json:"repeat_penalty"`
+	WebSearch      *bool           `json:"web_search"`
+	EnabledTools   map[string]bool `json:"enabled_tools"`
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -230,9 +304,24 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		repeatPenalty = *in.RepeatPenalty
 	}
 
-	var tools []llama.Tool
-	if active.EnableTools {
-		tools = llama.MemoryTools()
+	toolCfg := active.Tools
+	if in.WebSearch != nil {
+		toolCfg.WebSearch = *in.WebSearch
+		toolCfg.FetchURL = *in.WebSearch
+	}
+	if in.EnabledTools != nil {
+		if v, ok := in.EnabledTools["guardar_error"]; ok {
+			toolCfg.SaveError = v
+		}
+		if v, ok := in.EnabledTools["buscar_errores"]; ok {
+			toolCfg.SearchMemory = v
+		}
+		if v, ok := in.EnabledTools["buscar_web"]; ok {
+			toolCfg.WebSearch = v
+		}
+		if v, ok := in.EnabledTools["leer_pagina"]; ok {
+			toolCfg.FetchURL = v
+		}
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -247,42 +336,179 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	writeSSE(w, map[string]any{"conversation_id": conv.ID, "profile": active.Name})
 	flusher.Flush()
 
-	req := llama.ChatRequest{
-		Model:         model,
-		Messages:      msgs,
-		Tools:         tools,
-		Stream:        true,
-		Temperature:   temp,
-		TopP:          topP,
-		MaxTokens:     maxTokens,
-		RepeatPenalty: repeatPenalty,
-	}
+	var sources []map[string]string
+	forceNoTools := false
+	lastIdx := len(msgs) - 1
 
-	res, err := s.llama.ChatStream(r.Context(), req, func(delta string, _ llama.StreamChunk) error {
-		writeSSE(w, map[string]any{"delta": delta})
-		flusher.Flush()
-		return nil
-	})
-	if err != nil {
-		writeSSE(w, map[string]any{"error": err.Error()})
-		flusher.Flush()
-		return
-	}
-
-	for _, tc := range res.ToolCalls {
-		if tc.Function.Name == "guardar_error" {
-			var proposal map[string]any
-			if err := json.Unmarshal([]byte(tc.Function.Arguments), &proposal); err == nil {
-				writeSSE(w, map[string]any{"pending_memory": proposal})
-				flusher.Flush()
+	if strings.HasPrefix(in.Message, "/buscar ") {
+		query := strings.TrimSpace(strings.TrimPrefix(in.Message, "/buscar "))
+		results, err := websearch.Search(r.Context(), query, s.cfg.WebMaxResults)
+		if err != nil {
+			writeSSE(w, map[string]any{"error": "Búsqueda web: " + err.Error()})
+			flusher.Flush()
+			return
+		}
+		for _, sr := range results {
+			sources = append(sources, map[string]string{"title": sr.Title, "url": sr.URL})
+		}
+		msgs[lastIdx].Content = fmt.Sprintf("Pregunta del usuario: %s\n\n%s", query, websearch.FormatResultsForPrompt(query, results))
+		forceNoTools = true
+	} else if strings.HasPrefix(in.Message, "/web ") {
+		rest := strings.TrimSpace(strings.TrimPrefix(in.Message, "/web "))
+		parts := strings.SplitN(rest, " ", 2)
+		targetURL := strings.TrimSpace(parts[0])
+		question := "Resume los datos principales de esta página en español."
+		if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+			question = strings.TrimSpace(parts[1])
+		}
+		page, err := websearch.FetchURL(r.Context(), targetURL, 4000)
+		if err != nil {
+			writeSSE(w, map[string]any{"error": "Lectura web: " + err.Error()})
+			flusher.Flush()
+			return
+		}
+		label := page.Title
+		if label == "" {
+			label = page.URL
+		}
+		sources = append(sources, map[string]string{"title": label, "url": page.URL})
+		msgs[lastIdx].Content = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, websearch.FormatPageForPrompt(page))
+		forceNoTools = true
+	} else if toolCfg.WebSearch && !toolCfg.SaveError && !toolCfg.SearchMemory {
+		results, err := websearch.Search(r.Context(), in.Message, s.cfg.WebMaxResults)
+		if err == nil && len(results) > 0 {
+			for _, sr := range results {
+				sources = append(sources, map[string]string{"title": sr.Title, "url": sr.URL})
 			}
+			msgs[0].Content += "\n\n" + websearch.FormatResultsForPrompt(in.Message, results)
 		}
 	}
 
-	if res.Text != "" {
-		_ = s.store.Append(conv.ID, llama.Message{Role: "assistant", Content: res.Text})
+	var tools []llama.Tool
+	if !forceNoTools {
+		tools = llama.ToolsFromNames(toolCfg.SaveError, toolCfg.SearchMemory, toolCfg.WebSearch, toolCfg.FetchURL)
 	}
-	writeSSE(w, map[string]any{"done": true, "timings": res.Timings})
+
+	var finalText string
+	var finalTimings *llama.Timings
+	for round := 0; round < 3; round++ {
+		req := llama.ChatRequest{
+			Model:         model,
+			Messages:      msgs,
+			Tools:         tools,
+			Stream:        true,
+			Temperature:   temp,
+			TopP:          topP,
+			MaxTokens:     maxTokens,
+			RepeatPenalty: repeatPenalty,
+		}
+
+		res, err := s.llama.ChatStream(r.Context(), req, func(delta string, _ llama.StreamChunk) error {
+			writeSSE(w, map[string]any{"delta": delta})
+			flusher.Flush()
+			return nil
+		})
+		if err != nil {
+			writeSSE(w, map[string]any{"error": err.Error()})
+			flusher.Flush()
+			return
+		}
+
+		finalText = res.Text
+		finalTimings = res.Timings
+
+		if len(res.ToolCalls) == 0 {
+			break
+		}
+
+		msgs = append(msgs, llama.Message{Role: "assistant", Content: res.Text, ToolCalls: res.ToolCalls})
+		needsFollowup := false
+
+		for _, tc := range res.ToolCalls {
+			switch tc.Function.Name {
+			case "guardar_error":
+				if !toolCfg.SaveError {
+					continue
+				}
+				var proposal map[string]any
+				if err := json.Unmarshal([]byte(tc.Function.Arguments), &proposal); err == nil {
+					writeSSE(w, map[string]any{"pending_memory": proposal})
+					flusher.Flush()
+				}
+			case "buscar_errores":
+				if !toolCfg.SearchMemory {
+					continue
+				}
+				var args struct {
+					Query string `json:"consulta"`
+				}
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				raw, _ := json.Marshal(s.memory.Search(args.Query, 5))
+				msgs = append(msgs, llama.Message{Role: "tool", ToolCallID: tc.ID, Content: string(raw)})
+				needsFollowup = true
+			case "buscar_web":
+				if !toolCfg.WebSearch {
+					continue
+				}
+				var args struct {
+					Query      string `json:"consulta"`
+					MaxResults int    `json:"max_resultados"`
+				}
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				maxRes := args.MaxResults
+				if maxRes <= 0 {
+					maxRes = s.cfg.WebMaxResults
+				}
+				results, err := websearch.Search(r.Context(), args.Query, maxRes)
+				var toolOut string
+				if err != nil {
+					toolOut = "Error buscando en la web: " + err.Error()
+				} else {
+					for _, sr := range results {
+						sources = append(sources, map[string]string{"title": sr.Title, "url": sr.URL})
+					}
+					toolOut = websearch.FormatResultsForPrompt(args.Query, results)
+				}
+				msgs = append(msgs, llama.Message{Role: "tool", ToolCallID: tc.ID, Content: toolOut})
+				needsFollowup = true
+			case "leer_pagina":
+				if !toolCfg.FetchURL {
+					continue
+				}
+				var args struct {
+					URL string `json:"url"`
+				}
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				page, err := websearch.FetchURL(r.Context(), args.URL, 4000)
+				var toolOut string
+				if err != nil {
+					toolOut = "Error leyendo la página: " + err.Error()
+				} else {
+					label := page.Title
+					if label == "" {
+						label = page.URL
+					}
+					sources = append(sources, map[string]string{"title": label, "url": page.URL})
+					toolOut = websearch.FormatPageForPrompt(page)
+				}
+				msgs = append(msgs, llama.Message{Role: "tool", ToolCallID: tc.ID, Content: toolOut})
+				needsFollowup = true
+			}
+		}
+
+		if !needsFollowup {
+			break
+		}
+	}
+
+	if len(sources) > 0 {
+		writeSSE(w, map[string]any{"web_sources": sources})
+		flusher.Flush()
+	}
+	if finalText != "" {
+		_ = s.store.Append(conv.ID, llama.Message{Role: "assistant", Content: finalText})
+	}
+	writeSSE(w, map[string]any{"done": true, "timings": finalTimings})
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	flusher.Flush()
 }

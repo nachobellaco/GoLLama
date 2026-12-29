@@ -32,10 +32,14 @@ go run . -mode web
 
 ## Comandos en CLI
 
-- `/perfil` — ver ajustes del perfil activo
+- `/ayuda` — menú completo con explicación y ejemplo de cada comando
+- `/herramientas` — menú interactivo para activar o desactivar cada herramienta y ahorrar tokens (`on`/`off <1-4|nombre|todas>`)
+- `/perfil` — ver ajustes del perfil activo y tokens de herramientas
 - `/perfil charla` | `/perfil programador` | `/perfil agente` — cambiar modo
 - `/recargar` — releer `.env` al instante sin reiniciar
 - `/restablecer` — volver a los ajustes iniciales de **`charla`**
+- `/buscar <consulta>` — buscar datos en internet y responder con las fuentes encontradas
+- `/web <url> [pregunta]` — leer una página web específica y responder sobre su contenido
 - `/memoria` — listar notas y errores guardados
 - `/guardar <nota>` — guardar nota rápida pidiendo confirmación `[s/N]`
 - `/guardar` — asistente paso a paso para guardar errores

@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import dns from 'dns/promises';
+import net from 'net';
 import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
@@ -83,6 +85,269 @@ function buildConversationInput(messages: ChatMessageInput[]) {
   );
 }
 
+interface WebSource {
+  title: string;
+  url: string;
+}
+
+interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    });
+}
+
+function stripTags(html: string): string {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function stripHtmlDocument(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isDisallowedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isDisallowedIp(address: string): boolean {
+  const lower = address.toLowerCase();
+  const kind = net.isIP(lower);
+  if (kind === 4) return isDisallowedIpv4(lower);
+  if (kind === 6) {
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) return true;
+    if (lower.startsWith('ff')) return true;
+    if (lower.startsWith('::ffff:')) {
+      return isDisallowedIpv4(lower.slice(7));
+    }
+    return false;
+  }
+  return true;
+}
+
+async function validatePublicUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('La URL no es válida.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Solo se permiten URLs con http:// o https://.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+    throw new Error('Por seguridad no se permiten direcciones locales o internas.');
+  }
+  if (net.isIP(hostname)) {
+    if (isDisallowedIp(hostname)) {
+      throw new Error('Por seguridad no se permiten direcciones IP privadas o locales.');
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(hostname, { all: true });
+  if (records.length === 0) {
+    throw new Error('No se pudo resolver el dominio solicitado.');
+  }
+  for (const rec of records) {
+    if (isDisallowedIp(rec.address)) {
+      throw new Error('Por seguridad no se permiten direcciones IP privadas o locales.');
+    }
+  }
+  return parsed;
+}
+
+function unwrapDdgUrl(raw: string): string {
+  const trimmed = decodeHtmlEntities(raw.trim());
+  const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+  try {
+    const u = new URL(normalized);
+    if (u.hostname.includes('duckduckgo.com')) {
+      const uddg = u.searchParams.get('uddg');
+      if (uddg) return uddg;
+    }
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+async function readLimitedText(resp: globalThis.Response, maxBytes = 1024 * 1024): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      chunks.push(value.subarray(0, value.byteLength - (total - maxBytes)));
+      await reader.cancel();
+      break;
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(Math.min(total, maxBytes));
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+}
+
+async function searchWebDuckDuckGo(query: string, maxResults = 5): Promise<WebSearchResult[]> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return [];
+  const limit = Math.min(8, Math.max(1, maxResults));
+  const endpoint = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`;
+
+  const resp = await fetch(endpoint, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; GoLlama/1.0)',
+      'Accept-Language': 'es-ES,es;q=0.9,en;q=0.7',
+    },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!resp.ok) {
+    throw new Error(`El buscador web respondió estado ${resp.status}.`);
+  }
+
+  const body = await readLimitedText(resp);
+  const linkRegex = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const matches: Array<{ index: number; end: number; href: string; title: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = linkRegex.exec(body)) !== null && matches.length < limit * 2) {
+    matches.push({
+      index: m.index,
+      end: m.index + m[0].length,
+      href: m[1],
+      title: stripTags(m[2]),
+    });
+  }
+
+  const results: WebSearchResult[] = [];
+  for (let i = 0; i < matches.length && results.length < limit; i++) {
+    const item = matches[i];
+    const targetUrl = unwrapDdgUrl(item.href);
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl) || !item.title) continue;
+    const segEnd = i + 1 < matches.length ? matches[i + 1].index : body.length;
+    const segment = body.slice(item.end, segEnd);
+    const snippetMatch = /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/i.exec(segment);
+    results.push({
+      title: item.title,
+      url: targetUrl,
+      snippet: snippetMatch ? stripTags(snippetMatch[1]) : '',
+    });
+  }
+  return results;
+}
+
+async function fetchPublicWebPage(rawUrl: string, maxChars = 4000): Promise<{ url: string; title: string; text: string }> {
+  const withScheme = rawUrl.includes('://') ? rawUrl.trim() : `https://${rawUrl.trim()}`;
+  let currentUrl = (await validatePublicUrl(withScheme)).toString();
+  let resp: globalThis.Response | null = null;
+
+  for (let hop = 0; hop <= 3; hop++) {
+    resp = await fetch(currentUrl, {
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; GoLlama/1.0)',
+        Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.7',
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) throw new Error('Redirección sin destino válido.');
+      const next = new URL(loc, currentUrl).toString();
+      currentUrl = (await validatePublicUrl(next)).toString();
+      continue;
+    }
+    break;
+  }
+
+  if (!resp || !resp.ok) {
+    throw new Error(`No se pudo abrir la página (estado ${resp?.status ?? 'desconocido'}).`);
+  }
+
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  if (contentType && !contentType.includes('text/') && !contentType.includes('json') && !contentType.includes('xml')) {
+    throw new Error(`Tipo de contenido no soportado: ${contentType}`);
+  }
+
+  const raw = await readLimitedText(resp);
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
+  const title = titleMatch ? stripTags(titleMatch[1]) : '';
+  const isHtml = contentType.includes('html') || /<html|<body/i.test(raw.slice(0, 512));
+  const fullText = isHtml ? stripHtmlDocument(raw) : raw.replace(/\s+/g, ' ').trim();
+  const limit = Math.min(12000, Math.max(500, maxChars));
+  const text = fullText.length > limit ? `${fullText.slice(0, limit)}…` : fullText;
+
+  return { url: currentUrl, title, text };
+}
+
+function extractSourcesFromSteps(steps: unknown): WebSource[] {
+  if (!Array.isArray(steps)) return [];
+  const seen = new Set<string>();
+  const sources: WebSource[] = [];
+  for (const step of steps) {
+    if (!step || typeof step !== 'object') continue;
+    const s = step as { type?: string; content?: Array<{ type?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }> };
+    if (s.type !== 'model_output' || !Array.isArray(s.content)) continue;
+    for (const block of s.content) {
+      if (block.type !== 'text' || !Array.isArray(block.annotations)) continue;
+      for (const ann of block.annotations) {
+        if (ann.type === 'url_citation' && typeof ann.url === 'string' && /^https?:\/\//i.test(ann.url)) {
+          if (!seen.has(ann.url)) {
+            seen.add(ann.url);
+            sources.push({ url: ann.url, title: ann.title || ann.url });
+          }
+        }
+      }
+    }
+  }
+  return sources;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -94,12 +359,46 @@ async function startServer() {
     });
   });
 
+  app.post('/api/web/search', async (req: Request, res: Response) => {
+    const body = req.body as { query?: string; maxResults?: number };
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    if (!query) {
+      res.status(400).json({ error: 'Escribe qué deseas buscar en la web.' });
+      return;
+    }
+    try {
+      const results = await searchWebDuckDuckGo(query, typeof body.maxResults === 'number' ? body.maxResults : 5);
+      res.json({ query, results });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Error consultando la web.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/web/fetch', async (req: Request, res: Response) => {
+    const body = req.body as { url?: string };
+    const url = typeof body.url === 'string' ? body.url.trim() : '';
+    if (!url) {
+      res.status(400).json({ error: 'Indica una URL válida (http:// o https://).' });
+      return;
+    }
+    try {
+      const page = await fetchPublicWebPage(url, 4000);
+      res.json(page);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'No se pudo leer la página.';
+      res.status(400).json({ error: message });
+    }
+  });
+
   app.post('/api/chat', async (req: Request, res: Response) => {
     const body = req.body as {
       messages?: ChatMessageInput[];
       systemPrompt?: string;
       model?: string;
       fastMode?: boolean;
+      webSearch?: boolean;
+      webTools?: { search?: boolean; url?: boolean };
     };
 
     if (!process.env.GEMINI_API_KEY) {
@@ -114,6 +413,23 @@ async function startServer() {
     if (!input || (Array.isArray(input) && input.length === 0)) {
       res.status(400).json({ error: 'Debes enviar al menos un mensaje válido.' });
       return;
+    }
+
+    const lastUserText = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const hasUrl = /https?:\/\/\S+/i.test(lastUserText);
+    const allowSearch = body.webTools?.search ?? Boolean(body.webSearch);
+    const allowUrl = body.webTools?.url ?? Boolean(body.webSearch);
+    const wantsSearch = allowSearch || /^\/buscar\s+/i.test(lastUserText.trim());
+    const wantsUrl = hasUrl && (allowUrl || /^\/web\s+/i.test(lastUserText.trim()));
+
+    const tools: Array<{ type: 'google_search' } | { type: 'url_context' }> = [];
+    if (wantsSearch || wantsUrl) {
+      if (wantsUrl) {
+        tools.push({ type: 'url_context' });
+      }
+      if (wantsSearch) {
+        tools.push({ type: 'google_search' });
+      }
     }
 
     const requestedModel = typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
@@ -136,6 +452,7 @@ async function startServer() {
     let firstTokenMs: number | null = null;
     let totalChars = 0;
     let chunkIndex = 0;
+    let webSources: WebSource[] = [];
     const completionId = `chatcmpl-${Date.now()}`;
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -150,12 +467,17 @@ async function startServer() {
         input,
         system_instruction: systemInstruction,
         generation_config: requestedModel === 'gemini-helium' ? { thinking_level: 'low' } : undefined,
+        tools: tools.length > 0 ? tools : undefined,
         stream: true,
         store: false,
       });
 
       for await (const event of stream) {
         if (clientClosed) break;
+        if (event.event_type === 'interaction.completed' && 'interaction' in event && event.interaction) {
+          const extracted = extractSourcesFromSteps((event.interaction as { steps?: unknown }).steps);
+          if (extracted.length > 0) webSources = extracted;
+        }
         if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
           if (firstTokenMs === null) {
             firstTokenMs = Date.now() - startMs;
@@ -202,6 +524,7 @@ async function startServer() {
             ttft_ms: firstTokenMs ?? elapsedMs,
             chunks: chunkIndex,
           },
+          web_sources: webSources.length > 0 ? webSources : undefined,
         });
         res.write('data: [DONE]\n\n');
       }

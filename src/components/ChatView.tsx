@@ -2,11 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUp,
+  BookOpen,
   Copy,
   Check,
+  Globe,
   RefreshCw,
   SlidersHorizontal,
   Square,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -14,12 +17,20 @@ import {
   ChatMessage,
   ChatProfileId,
   Conversation,
+  EnabledTools,
   GenerationParams,
   LocalConnectionStatus,
   PendingMemoryProposal,
   WorkspaceView,
 } from '../types';
 import { MarkdownContent } from '../lib/markdown';
+import {
+  ALL_ENABLED_TOOLS,
+  COMMAND_CATALOG,
+  COMMAND_CATEGORIES,
+  TOOL_CATALOG,
+  getToolTokenStats,
+} from '../lib/catalog';
 
 interface ChatViewProps {
   conversation: Conversation;
@@ -87,11 +98,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onProposeFromMessage,
 }) => {
   const [input, setInput] = useState('');
-  const [showSettings, setShowSettings] = useState(false);
+  const [activeDrawer, setActiveDrawer] = useState<'none' | 'settings' | 'tools' | 'commands'>('none');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [draftMemory, setDraftMemory] = useState<PendingMemoryProposal | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const toolStats = getToolTokenStats(params.enabledTools);
+
+  const updateTools = (next: EnabledTools) => {
+    onChangeParams({
+      ...params,
+      enabledTools: next,
+      useMemory: next.guardar_error || next.buscar_errores,
+      useWebSearch: next.buscar_web || next.leer_pagina,
+    });
+  };
 
   useEffect(() => {
     setDraftMemory(pendingMemory);
@@ -107,6 +129,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const submit = (text?: string) => {
     const value = (text ?? input).trim();
     if (!value || isStreaming) return;
+    const lower = value.toLowerCase();
+    if (lower === '/ayuda' || lower === '/help' || lower === '/comandos' || lower === '/?') {
+      setInput('');
+      setActiveDrawer('commands');
+      return;
+    }
+    if (lower === '/herramientas' || lower === '/tools') {
+      setInput('');
+      setActiveDrawer('tools');
+      return;
+    }
     setInput('');
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
@@ -232,12 +265,36 @@ export const ChatView: React.FC<ChatViewProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveDrawer((prev) => (prev === 'tools' ? 'none' : 'tools'))}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
+                activeDrawer === 'tools'
+                  ? 'border-[#00ADD8] text-[#007D9C] dark:text-[#56C8E8] bg-[#00ADD8]/10'
+                  : 'border-slate-200 dark:border-[#30363D] text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22]'
+              }`}
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              <span>Herramientas ({toolStats.activeCount}/{toolStats.totalCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveDrawer((prev) => (prev === 'commands' ? 'none' : 'commands'))}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeDrawer === 'commands'
+                  ? 'border-[#00ADD8] text-[#007D9C] dark:text-[#56C8E8] bg-[#00ADD8]/10'
+                  : 'border-slate-200 dark:border-[#30363D] text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22]'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Comandos</span>
+            </button>
             {params.useMemory && (
               <button
                 type="button"
                 onClick={() => onNavigate('memory')}
-                className="hidden sm:inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-[#8B949E] hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                className="hidden md:inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-[#8B949E] hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer tabular-nums px-1"
               >
                 <span>Memoria</span>
                 <span aria-hidden="true">·</span>
@@ -246,15 +303,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
             )}
             <button
               type="button"
-              onClick={() => setShowSettings((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                showSettings
+              onClick={() => setActiveDrawer((prev) => (prev === 'settings' ? 'none' : 'settings'))}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeDrawer === 'settings'
                   ? 'border-[#00ADD8] text-[#007D9C] dark:text-[#56C8E8] bg-[#00ADD8]/10'
                   : 'border-slate-200 dark:border-[#30363D] text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22]'
               }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Parámetros</span>
+              <span className="hidden sm:inline">Parámetros</span>
             </button>
           </div>
         </div>
@@ -346,38 +403,62 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             <span className="text-sm text-slate-400 dark:text-[#8B949E]">Generando respuesta...</span>
                           )}
                           {msg.content && (
-                            <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-[#8B949E] tabular-nums">
-                              {msg.metrics && (
-                                <>
-                                  <span>{msg.metrics.tokens} tokens</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{msg.metrics.tokensPerSec} tok/s</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{(msg.metrics.elapsedMs / 1000).toFixed(2)} s</span>
-                                  <span aria-hidden="true">·</span>
-                                </>
+                            <>
+                              {msg.sources && msg.sources.length > 0 && (
+                                <div className="mt-3 pt-2.5 border-t border-slate-200 dark:border-[#21262D] flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
+                                  <span className="inline-flex items-center gap-1 text-slate-500 dark:text-[#8B949E] font-medium">
+                                    <Globe className="w-3 h-3" />
+                                    Fuentes:
+                                  </span>
+                                  {msg.sources
+                                    .filter((s) => /^https?:\/\//i.test(s.url))
+                                    .map((src) => (
+                                      <a
+                                        key={src.url}
+                                        href={src.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-[#007D9C] dark:text-[#56C8E8] hover:underline truncate max-w-[260px]"
+                                        title={src.url}
+                                      >
+                                        {src.title || src.url}
+                                      </a>
+                                    ))}
+                                </div>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => handleCopy(msg.id, msg.content)}
-                                className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
-                              >
-                                {copiedId === msg.id ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
+                              <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-[#8B949E] tabular-nums">
+                                {msg.metrics && (
+                                  <>
+                                    <span>{msg.metrics.tokens} tokens</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{msg.metrics.tokensPerSec} tok/s</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{(msg.metrics.elapsedMs / 1000).toFixed(2)} s</span>
+                                    <span aria-hidden="true">·</span>
+                                  </>
                                 )}
-                                <span>{copiedId === msg.id ? 'Copiado' : 'Copiar'}</span>
-                              </button>
-                              <span aria-hidden="true">·</span>
-                              <button
-                                type="button"
-                                onClick={() => onProposeFromMessage(msg)}
-                                className="hover:text-[#007D9C] dark:hover:text-[#56C8E8] transition-colors cursor-pointer"
-                              >
-                                Guardar en memoria
-                              </button>
-                            </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopy(msg.id, msg.content)}
+                                  className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                                >
+                                  {copiedId === msg.id ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>{copiedId === msg.id ? 'Copiado' : 'Copiar'}</span>
+                                </button>
+                                <span aria-hidden="true">·</span>
+                                <button
+                                  type="button"
+                                  onClick={() => onProposeFromMessage(msg)}
+                                  className="hover:text-[#007D9C] dark:hover:text-[#56C8E8] transition-colors cursor-pointer"
+                                >
+                                  Guardar en memoria
+                                </button>
+                              </div>
+                            </>
                           )}
                         </>
                       )}
@@ -474,8 +555,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 onKeyDown={handleKeyDown}
                 placeholder={
                   backend === 'local'
-                    ? 'Escribe un mensaje para tu llama-server local...'
-                    : 'Escribe un mensaje (Enter para enviar, Shift+Enter nueva línea)...'
+                    ? 'Escribe un mensaje, /buscar <tema> o /web <url> <pregunta>...'
+                    : 'Escribe un mensaje, /buscar <tema> o /web <url> <pregunta>...'
                 }
                 className="flex-1 resize-none bg-transparent text-sm sm:text-[15px] leading-relaxed text-slate-900 dark:text-[#E6EDF3] placeholder:text-slate-400 dark:placeholder:text-[#6E7681] focus:outline-none py-1 max-h-40"
               />
@@ -517,14 +598,188 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       </div>
 
+      {/* Tools drawer */}
+      {activeDrawer === 'tools' && (
+        <aside className="w-80 lg:w-96 shrink-0 border-l border-slate-200 dark:border-[#21262D] bg-slate-50 dark:bg-[#0B0F14] overflow-y-auto p-4 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Herramientas</h3>
+              <p className="text-[11px] text-slate-500 dark:text-[#8B949E] mt-0.5 tabular-nums">
+                {toolStats.activeCount}/{toolStats.totalCount} activas · ~{toolStats.activeTokens} tok/turno
+                {toolStats.savedTokens > 0 ? ` · ahorro ~${toolStats.savedTokens} tok` : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveDrawer('none')}
+              aria-label="Cerrar menú de herramientas"
+              className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <p className="text-xs leading-relaxed text-slate-600 dark:text-[#8B949E]">
+            Activa solo lo que necesites para reducir tokens en cada mensaje. Los comandos{' '}
+            <code className="font-mono text-[11px] text-slate-900 dark:text-[#E6EDF3]">/buscar</code> y{' '}
+            <code className="font-mono text-[11px] text-slate-900 dark:text-[#E6EDF3]">/web</code>{' '}
+            funcionan siempre aunque las herramientas automáticas estén apagadas.
+          </p>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => updateTools({ ...ALL_ENABLED_TOOLS })}
+              className="flex-1 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-[#30363D] text-xs font-medium text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22] cursor-pointer"
+            >
+              Activar todas
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                updateTools({
+                  guardar_error: false,
+                  buscar_errores: false,
+                  buscar_web: false,
+                  leer_pagina: false,
+                })
+              }
+              className="flex-1 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-[#30363D] text-xs font-medium text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22] cursor-pointer"
+            >
+              Apagar todas
+            </button>
+          </div>
+
+          <div className="space-y-2.5">
+            {TOOL_CATALOG.map((tool) => {
+              const checked = params.enabledTools[tool.key];
+              return (
+                <label
+                  key={tool.key}
+                  className={`flex items-start justify-between gap-3 p-3 rounded-lg border transition-colors cursor-pointer ${
+                    checked
+                      ? 'border-[#00ADD8]/50 bg-[#00ADD8]/5'
+                      : 'border-slate-200 dark:border-[#21262D] bg-white dark:bg-[#0D1117]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                      <span>{tool.label}</span>
+                      <span className="font-mono font-normal text-[10px] text-slate-500 dark:text-[#8B949E] tabular-nums">
+                        ~{tool.estimatedTokens} tok
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-[#8B949E]">
+                      {tool.description}
+                    </p>
+                    <code className="mt-1 inline-block text-[10px] font-mono text-slate-500 dark:text-[#6E7681]">
+                      {tool.key}
+                    </code>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) =>
+                      updateTools({
+                        ...params.enabledTools,
+                        [tool.key]: e.target.checked,
+                      })
+                    }
+                    className="accent-[#00ADD8] w-4 h-4 mt-0.5 shrink-0"
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </aside>
+      )}
+
+      {/* Commands reference drawer */}
+      {activeDrawer === 'commands' && (
+        <aside className="w-80 lg:w-96 shrink-0 border-l border-slate-200 dark:border-[#21262D] bg-slate-50 dark:bg-[#0B0F14] overflow-y-auto p-4 space-y-5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Menú de comandos</h3>
+              <p className="text-[11px] text-slate-500 dark:text-[#8B949E] mt-0.5">
+                Guía completa de uso en web y CLI Go
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveDrawer('none')}
+              aria-label="Cerrar menú de comandos"
+              className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {COMMAND_CATEGORIES.map((category) => {
+            const items = COMMAND_CATALOG.filter((c) => c.category === category);
+            return (
+              <div key={category} className="space-y-2">
+                <h4 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#8B949E]">
+                  {category}
+                </h4>
+                <div className="space-y-2">
+                  {items.map((cmd) => (
+                    <div
+                      key={cmd.syntax}
+                      className="rounded-lg border border-slate-200 dark:border-[#21262D] bg-white dark:bg-[#0D1117] p-3 space-y-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <code className="text-xs font-mono font-semibold text-[#007D9C] dark:text-[#56C8E8] break-all">
+                          {cmd.syntax}
+                        </code>
+                        <span className="text-[10px] text-slate-400 dark:text-[#6E7681] whitespace-nowrap shrink-0">
+                          {cmd.scope}
+                        </span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-slate-600 dark:text-[#8B949E]">
+                        {cmd.description}
+                      </p>
+                      {cmd.example && (
+                        <p className="text-[10px] font-mono text-slate-500 dark:text-[#6E7681] break-all">
+                          Ej: {cmd.example}
+                        </p>
+                      )}
+                      {cmd.insertText && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const txt = cmd.insertText!;
+                            if (txt === '/herramientas') {
+                              setActiveDrawer('tools');
+                            } else if (txt === '/ayuda') {
+                              setActiveDrawer('commands');
+                            } else {
+                              setInput(txt);
+                              textareaRef.current?.focus();
+                              setActiveDrawer('none');
+                            }
+                          }}
+                          className="mt-1 inline-flex items-center text-[11px] font-medium text-[#007D9C] dark:text-[#56C8E8] hover:underline cursor-pointer"
+                        >
+                          {cmd.insertText === '/herramientas' ? 'Abrir herramientas' : cmd.insertText === '/ayuda' ? 'Ya estás aquí' : 'Insertar en el chat'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </aside>
+      )}
+
       {/* Collapsible parameters panel */}
-      {showSettings && (
+      {activeDrawer === 'settings' && (
         <aside className="w-72 lg:w-80 shrink-0 border-l border-slate-200 dark:border-[#21262D] bg-slate-50 dark:bg-[#0B0F14] overflow-y-auto p-4 space-y-5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Parámetros</h3>
             <button
               type="button"
-              onClick={() => setShowSettings(false)}
+              onClick={() => setActiveDrawer('none')}
               aria-label="Cerrar panel de parámetros"
               className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
             >
@@ -657,16 +912,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 type="checkbox"
                 checked={params.stream}
                 onChange={(e) => onChangeParams({ ...params, stream: e.target.checked })}
-                className="accent-[#00ADD8] w-4 h-4"
-              />
-            </label>
-
-            <label className="flex items-center justify-between text-xs text-slate-700 dark:text-[#C9D1D9] cursor-pointer">
-              <span>Usar memoria de errores</span>
-              <input
-                type="checkbox"
-                checked={params.useMemory}
-                onChange={(e) => onChangeParams({ ...params, useMemory: e.target.checked })}
                 className="accent-[#00ADD8] w-4 h-4"
               />
             </label>

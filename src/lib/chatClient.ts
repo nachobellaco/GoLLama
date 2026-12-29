@@ -1,4 +1,4 @@
-import { CapturedWireExchange, ChatBackendMode, ChatMessage, GenerationParams } from '../types';
+import { CapturedWireExchange, ChatBackendMode, ChatMessage, GenerationParams, WebSource } from '../types';
 
 export interface StreamCallbacks {
   onDelta: (text: string) => void;
@@ -12,7 +12,53 @@ export interface StreamResult {
   ttftMs: number;
   tokensPerSec: number;
   model: string;
+  sources?: WebSource[];
   exchange: CapturedWireExchange;
+}
+
+export interface WebSearchResultItem {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export async function searchWeb(query: string, maxResults = 5): Promise<WebSearchResultItem[]> {
+  const res = await fetch('/api/web/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query, maxResults }),
+  });
+  if (!res.ok) {
+    let msg = `Error buscando en web (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const data = (await res.json()) as { results?: WebSearchResultItem[] };
+  return Array.isArray(data.results) ? data.results : [];
+}
+
+export async function fetchWebPage(url: string): Promise<{ url: string; title: string; text: string }> {
+  const res = await fetch('/api/web/fetch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+  if (!res.ok) {
+    let msg = `Error leyendo la página (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as { url: string; title: string; text: string };
 }
 
 function normalizeBaseUrl(raw: string): string {
@@ -99,6 +145,11 @@ export async function streamChatCompletion(options: {
         model: geminiModel,
         systemPrompt: params.systemPrompt,
         messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        webSearch: params.enabledTools.buscar_web || params.useWebSearch,
+        webTools: {
+          search: params.enabledTools.buscar_web,
+          url: params.enabledTools.leer_pagina,
+        },
       };
 
   const requestBody = JSON.stringify(payload, null, 2);
@@ -107,6 +158,7 @@ export async function streamChatCompletion(options: {
   let fullText = '';
   let serverTokens = 0;
   let serverTps = 0;
+  let webSources: WebSource[] = [];
   let resolvedModel = isLocal ? localModel || 'local-gguf' : geminiModel;
   const sseChunks: string[] = [];
 
@@ -209,6 +261,7 @@ export async function streamChatCompletion(options: {
         choices?: Array<{ delta?: { content?: string } }>;
         usage?: { completion_tokens?: number };
         timings?: { predicted_n?: number; predicted_per_second?: number; ttft_ms?: number };
+        web_sources?: WebSource[];
       };
       try {
         parsed = JSON.parse(dataStr);
@@ -236,6 +289,11 @@ export async function streamChatCompletion(options: {
       if (parsed.timings?.predicted_n) serverTokens = parsed.timings.predicted_n;
       if (parsed.usage?.completion_tokens) serverTokens = parsed.usage.completion_tokens;
       if (parsed.timings?.predicted_per_second) serverTps = parsed.timings.predicted_per_second;
+      if (Array.isArray(parsed.web_sources) && parsed.web_sources.length > 0) {
+        webSources = parsed.web_sources.filter(
+          (s) => s && typeof s.url === 'string' && /^https?:\/\//i.test(s.url)
+        );
+      }
     }
   }
 
@@ -252,6 +310,7 @@ export async function streamChatCompletion(options: {
     ttftMs: firstTokenMs ?? elapsedMs,
     tokensPerSec,
     model: resolvedModel,
+    sources: webSources.length > 0 ? webSources : undefined,
     exchange,
   };
 }

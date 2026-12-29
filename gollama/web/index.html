@@ -26,6 +26,20 @@
     input#input { flex: 1; background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 8px; padding: 10px 14px; font-size: 14px; }
     button.primary { background: #00add8; color: #05161c; font-weight: 600; border: 0; padding: 10px 16px; font-size: 13px; }
     button.ghost { background: transparent; color: #c9d1d9; border: 1px solid #30363d; }
+    .sources { margin-top: 8px; padding-top: 8px; border-top: 1px solid #21262d; display: flex; flex-wrap: wrap; gap: 6px; }
+    .sources a { font-size: 11px; color: #56c8e8; text-decoration: none; border: 1px solid #30363d; border-radius: 5px; padding: 2px 7px; }
+    .sources a:hover { border-color: #00add8; }
+    label.toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #c9d1d9; cursor: pointer; }
+    .drawer { display: none; border-bottom: 1px solid #30363d; background: #161b22; padding: 14px 20px; }
+    .drawer-inner { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+    .drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .tool-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 8px 10px; border: 1px solid #21262d; border-radius: 8px; background: #0d1117; }
+    .tool-meta { font-size: 11px; color: #8b949e; margin-top: 2px; }
+    .cmd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
+    .cmd-item { text-align: left; background: #0d1117; border: 1px solid #21262d; color: #e6edf3; padding: 8px 10px; border-radius: 8px; }
+    .cmd-item:hover { border-color: #00add8; }
+    .cmd-code { font-family: ui-monospace, monospace; font-size: 12px; color: #56c8e8; display: block; }
+    .cmd-desc { font-size: 11px; color: #8b949e; margin-top: 3px; display: block; line-height: 1.4; }
   </style>
 </head>
 <body>
@@ -37,11 +51,38 @@
         <option value="programador">Programador</option>
         <option value="agente">Agente</option>
       </select>
+      <button type="button" class="ghost" id="btn-tools">Herramientas</button>
+      <button type="button" class="ghost" id="btn-commands">Comandos</button>
       <button type="button" class="ghost" id="btn-reload">Recargar .env</button>
       <button type="button" class="ghost" id="btn-reset">Restablecer (Charla)</button>
       <span id="status">Comprobando...</span>
     </div>
   </header>
+  <section id="tools-drawer" class="drawer">
+    <div class="drawer-inner">
+      <div class="drawer-head">
+        <div>
+          <strong style="font-size:13px">Herramientas activas</strong>
+          <span id="tools-summary" style="font-size:12px;color:#8b949e;margin-left:8px"></span>
+        </div>
+        <div class="row">
+          <button type="button" class="ghost" id="tools-all-on">Activar todas</button>
+          <button type="button" class="ghost" id="tools-all-off">Desactivar todas</button>
+          <button type="button" class="ghost" id="tools-close">Cerrar</button>
+        </div>
+      </div>
+      <div id="tools-list" style="display:flex;flex-direction:column;gap:6px"></div>
+    </div>
+  </section>
+  <section id="cmds-drawer" class="drawer">
+    <div class="drawer-inner">
+      <div class="drawer-head">
+        <strong style="font-size:13px">Comandos disponibles (clic para insertar)</strong>
+        <button type="button" class="ghost" id="cmds-close">Cerrar</button>
+      </div>
+      <div id="cmds-list" class="cmd-grid"></div>
+    </div>
+  </section>
   <main id="messages"></main>
   <section id="confirm-box">
     <div id="confirm-inner">
@@ -66,6 +107,12 @@
     const messagesEl = document.getElementById('messages');
     const statusEl = document.getElementById('status');
     const profileEl = document.getElementById('profile');
+    const toolsDrawer = document.getElementById('tools-drawer');
+    const toolsList = document.getElementById('tools-list');
+    const toolsSummary = document.getElementById('tools-summary');
+    const cmdsDrawer = document.getElementById('cmds-drawer');
+    const cmdsList = document.getElementById('cmds-list');
+    const btnTools = document.getElementById('btn-tools');
     const form = document.getElementById('form');
     const input = document.getElementById('input');
     const confirmBox = document.getElementById('confirm-box');
@@ -73,19 +120,164 @@
     const memContext = document.getElementById('mem-context');
     const memSolution = document.getElementById('mem-solution');
 
+    const TOOL_DEFS = [
+      { key: 'guardar_error', label: 'Guardar en memoria', desc: 'Propone guardar errores y soluciones (siempre pide confirmación).', cost: 115 },
+      { key: 'buscar_errores', label: 'Buscar en memoria', desc: 'Consulta hechos y errores previos antes de responder.', cost: 65 },
+      { key: 'buscar_web', label: 'Buscar en web', desc: 'Permite búsquedas automáticas en internet sin API key.', cost: 85 },
+      { key: 'leer_pagina', label: 'Leer página web', desc: 'Extrae el texto principal de una URL pública http/https.', cost: 65 }
+    ];
+
+    const CMD_DEFS = [
+      { cmd: '/buscar ', desc: 'Busca datos en internet y responde usando las fuentes.' },
+      { cmd: '/web ', desc: 'Lee una URL pública y responde la pregunta que indiques.' },
+      { cmd: '/ayuda', desc: 'CLI: muestra el menú completo de comandos y ejemplos.' },
+      { cmd: '/herramientas', desc: 'CLI: abre el menú para activar/desactivar herramientas y ahorrar tokens.' },
+      { cmd: '/memoria', desc: 'CLI: lista los hechos y errores guardados.' },
+      { cmd: '/guardar ', desc: 'CLI: guarda una nota rápida pidiendo confirmación [s/N].' },
+      { cmd: '/olvidar ', desc: 'CLI: borra una entrada de memoria por su ID.' },
+      { cmd: '/perfil ', desc: 'CLI: cambia entre charla, programador o agente.' },
+      { cmd: '/recargar', desc: 'CLI: relee el archivo .env sin reiniciar.' },
+      { cmd: '/restablecer', desc: 'CLI: vuelve a los valores iniciales de modo charla.' },
+      { cmd: '/reset', desc: 'CLI: limpia el historial de la charla actual.' }
+    ];
+
+    let enabledTools = {
+      guardar_error: true,
+      buscar_errores: true,
+      buscar_web: false,
+      leer_pagina: false
+    };
+
+    function renderTools() {
+      toolsList.textContent = '';
+      let activeCount = 0;
+      let tokTotal = 0;
+      let tokMax = 0;
+      for (const def of TOOL_DEFS) {
+        tokMax += def.cost;
+        const on = Boolean(enabledTools[def.key]);
+        if (on) { activeCount++; tokTotal += def.cost; }
+        const row = document.createElement('label');
+        row.className = 'tool-row';
+        row.style.cursor = 'pointer';
+        const left = document.createElement('div');
+        const title = document.createElement('div');
+        title.style.fontSize = '12px';
+        title.style.fontWeight = '600';
+        title.textContent = def.label + ' (' + def.key + ')';
+        const meta = document.createElement('div');
+        meta.className = 'tool-meta';
+        meta.textContent = def.desc + ' · ~' + def.cost + ' tok/turno';
+        left.appendChild(title);
+        left.appendChild(meta);
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = on;
+        cb.addEventListener('change', async () => {
+          enabledTools[def.key] = cb.checked;
+          await fetch('/api/tools', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ profile: profileEl.value, tool: def.key, enabled: cb.checked })
+          });
+          renderTools();
+        });
+        row.appendChild(left);
+        row.appendChild(cb);
+        toolsList.appendChild(row);
+      }
+      const saved = Math.max(0, tokMax - tokTotal);
+      toolsSummary.textContent = activeCount + '/4 activas · ~' + tokTotal + ' tok/turno (ahorro ~' + saved + ')';
+      btnTools.textContent = 'Herramientas (' + activeCount + '/4)';
+    }
+
+    function renderCommands() {
+      cmdsList.textContent = '';
+      for (const item of CMD_DEFS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cmd-item';
+        const c = document.createElement('span');
+        c.className = 'cmd-code';
+        c.textContent = item.cmd.trim();
+        const d = document.createElement('span');
+        d.className = 'cmd-desc';
+        d.textContent = item.desc;
+        b.appendChild(c);
+        b.appendChild(d);
+        b.addEventListener('click', () => {
+          if (item.cmd.startsWith('/buscar') || item.cmd.startsWith('/web')) {
+            input.value = item.cmd;
+            input.focus();
+            cmdsDrawer.style.display = 'none';
+          }
+        });
+        cmdsList.appendChild(b);
+      }
+    }
+
+    btnTools.addEventListener('click', () => {
+      cmdsDrawer.style.display = 'none';
+      toolsDrawer.style.display = toolsDrawer.style.display === 'block' ? 'none' : 'block';
+    });
+    document.getElementById('tools-close').addEventListener('click', () => { toolsDrawer.style.display = 'none'; });
+    document.getElementById('btn-commands').addEventListener('click', () => {
+      toolsDrawer.style.display = 'none';
+      cmdsDrawer.style.display = cmdsDrawer.style.display === 'block' ? 'none' : 'block';
+    });
+    document.getElementById('cmds-close').addEventListener('click', () => { cmdsDrawer.style.display = 'none'; });
+
+    document.getElementById('tools-all-on').addEventListener('click', async () => {
+      enabledTools = { guardar_error: true, buscar_errores: true, buscar_web: true, leer_pagina: true };
+      await fetch('/api/tools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: profileEl.value, all: true })
+      });
+      renderTools();
+    });
+    document.getElementById('tools-all-off').addEventListener('click', async () => {
+      enabledTools = { guardar_error: false, buscar_errores: false, buscar_web: false, leer_pagina: false };
+      await fetch('/api/tools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: profileEl.value, all: false })
+      });
+      renderTools();
+    });
+
     async function loadProfiles() {
       try {
         const res = await fetch('/api/profiles');
         const data = await res.json();
         if (data.active) profileEl.value = data.active;
-      } catch {}
+        if (data.tools) enabledTools = Object.assign(enabledTools, data.tools);
+        renderTools();
+      } catch { renderTools(); }
     }
+    renderCommands();
+
+    profileEl.addEventListener('change', async () => {
+      try {
+        const res = await fetch('/api/profiles');
+        const data = await res.json();
+        const prof = data.profiles && data.profiles[profileEl.value];
+        if (prof && prof.tools) {
+          enabledTools = Object.assign(enabledTools, prof.tools);
+          renderTools();
+        }
+      } catch {}
+    });
 
     document.getElementById('btn-reload').addEventListener('click', async () => {
       const res = await fetch('/api/profile/reload', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         if (data.active) profileEl.value = data.active;
+        if (data.profiles && data.profiles[profileEl.value] && data.profiles[profileEl.value].tools) {
+          enabledTools = Object.assign(enabledTools, data.profiles[profileEl.value].tools);
+          renderTools();
+        }
         checkHealth();
       }
     });
@@ -93,7 +285,12 @@
     document.getElementById('btn-reset').addEventListener('click', async () => {
       const res = await fetch('/api/profile/reset', { method: 'POST' });
       if (res.ok) {
+        const data = await res.json();
         profileEl.value = 'charla';
+        if (data.profiles && data.profiles.charla && data.profiles.charla.tools) {
+          enabledTools = Object.assign(enabledTools, data.profiles.charla.tools);
+          renderTools();
+        }
         checkHealth();
       }
     });
@@ -148,7 +345,12 @@
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversation_id: convId, profile: profileEl.value, message: text })
+        body: JSON.stringify({
+          conversation_id: convId,
+          profile: profileEl.value,
+          message: text,
+          enabled_tools: enabledTools
+        })
       });
 
       const reader = res.body.getReader();
@@ -167,6 +369,20 @@
           const evt = JSON.parse(payload);
           if (evt.conversation_id) convId = evt.conversation_id;
           if (evt.delta) bot.textContent += evt.delta;
+          if (Array.isArray(evt.web_sources) && evt.web_sources.length > 0) {
+            const box = document.createElement('div');
+            box.className = 'sources';
+            for (const src of evt.web_sources) {
+              if (typeof src.url !== 'string' || !/^https?:\/\//i.test(src.url)) continue;
+              const a = document.createElement('a');
+              a.href = src.url;
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+              a.textContent = src.title || src.url;
+              box.appendChild(a);
+            }
+            if (box.childNodes.length > 0) bot.appendChild(box);
+          }
           if (evt.pending_memory) {
             memError.value = evt.pending_memory.error || '';
             memContext.value = evt.pending_memory.contexto || '';

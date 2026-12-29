@@ -7,30 +7,47 @@ import (
 	"strings"
 )
 
+// ToolConfig permite activar o desactivar cada herramienta de forma independiente para ahorrar tokens.
+type ToolConfig struct {
+	SaveError    bool `json:"guardar_error"`
+	SearchMemory bool `json:"buscar_errores"`
+	WebSearch    bool `json:"buscar_web"`
+	FetchURL     bool `json:"leer_pagina"`
+}
+
+// SyncFlags mantiene coherentes los indicadores generales EnableTools y EnableWeb.
+func (p *Profile) SyncFlags() {
+	p.EnableTools = p.Tools.SaveError || p.Tools.SearchMemory
+	p.EnableWeb = p.Tools.WebSearch || p.Tools.FetchURL
+}
+
 // Profile define los ajustes independientes para cada modo: charla, programador o agente.
 type Profile struct {
-	Name          string  `json:"name"`
-	Label         string  `json:"label"`
-	Model         string  `json:"model"`
-	SystemText    string  `json:"system"`
-	Temperature   float64 `json:"temperature"`
-	TopP          float64 `json:"top_p"`
-	MaxTokens     int     `json:"max_tokens"`
-	RepeatPenalty float64 `json:"repeat_penalty"`
-	EnableTools   bool    `json:"enable_tools"`
+	Name          string     `json:"name"`
+	Label         string     `json:"label"`
+	Model         string     `json:"model"`
+	SystemText    string     `json:"system"`
+	Temperature   float64    `json:"temperature"`
+	TopP          float64    `json:"top_p"`
+	MaxTokens     int        `json:"max_tokens"`
+	RepeatPenalty float64    `json:"repeat_penalty"`
+	EnableTools   bool       `json:"enable_tools"`
+	EnableWeb     bool       `json:"enable_web"`
+	Tools         ToolConfig `json:"tools"`
 }
 
 // Config almacena los parámetros de ejecución de GoLlama y los perfiles cargados desde .env.
 type Config struct {
-	EnvFile    string             `json:"env_file"`
-	EnvLoaded  bool               `json:"env_loaded"`
-	Mode       string             `json:"mode"`
-	ServerAddr string             `json:"server_addr"`
-	LlamaURL   string             `json:"llama_url"`
-	APIKey     string             `json:"-"`
-	DataDir    string             `json:"data_dir"`
-	Profile    string             `json:"profile"`
-	Profiles   map[string]Profile `json:"profiles"`
+	EnvFile       string             `json:"env_file"`
+	EnvLoaded     bool               `json:"env_loaded"`
+	Mode          string             `json:"mode"`
+	ServerAddr    string             `json:"server_addr"`
+	LlamaURL      string             `json:"llama_url"`
+	APIKey        string             `json:"-"`
+	DataDir       string             `json:"data_dir"`
+	WebMaxResults int                `json:"web_max_results"`
+	Profile       string             `json:"profile"`
+	Profiles      map[string]Profile `json:"profiles"`
 }
 
 // DefaultProfiles devuelve los valores iniciales de fábrica para cada perfil.
@@ -46,6 +63,13 @@ func DefaultProfiles() map[string]Profile {
 			MaxTokens:     1024,
 			RepeatPenalty: 1.1,
 			EnableTools:   true,
+			EnableWeb:     false,
+			Tools: ToolConfig{
+				SaveError:    true,
+				SearchMemory: true,
+				WebSearch:    false,
+				FetchURL:     false,
+			},
 		},
 		"programador": {
 			Name:          "programador",
@@ -57,17 +81,31 @@ func DefaultProfiles() map[string]Profile {
 			MaxTokens:     2048,
 			RepeatPenalty: 1.05,
 			EnableTools:   true,
+			EnableWeb:     true,
+			Tools: ToolConfig{
+				SaveError:    true,
+				SearchMemory: true,
+				WebSearch:    true,
+				FetchURL:     true,
+			},
 		},
 		"agente": {
 			Name:          "agente",
 			Label:         "Agente",
 			Model:         "",
-			SystemText:    "Eres un agente técnico preciso y metódico. Responde en español en pasos breves y accionables. Verifica siempre la memoria antes de responder, propón guardar errores con solución usando guardar_error cuando corresponda (nunca sin confirmación del usuario) y jamás inventes hechos ni resultados.",
+			SystemText:    "Eres un agente técnico preciso y metódico. Responde en español en pasos breves y accionables. Verifica la memoria cuando corresponda, usa buscar_web o leer_pagina si el usuario pide datos externos o una URL, propón guardar errores con solución usando guardar_error (nunca sin confirmación del usuario) y jamás inventes hechos ni resultados.",
 			Temperature:   0.15,
 			TopP:          0.8,
 			MaxTokens:     2048,
 			RepeatPenalty: 1.1,
 			EnableTools:   true,
+			EnableWeb:     true,
+			Tools: ToolConfig{
+				SaveError:    true,
+				SearchMemory: true,
+				WebSearch:    true,
+				FetchURL:     true,
+			},
 		},
 	}
 }
@@ -132,12 +170,89 @@ func (c *Config) SetProfile(name string) bool {
 	return true
 }
 
+// NormalizeToolName normaliza un número o alias al identificador interno de la herramienta.
+func NormalizeToolName(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "guardar_error", "guardar", "save":
+		return "guardar_error", true
+	case "2", "buscar_errores", "memoria", "memory":
+		return "buscar_errores", true
+	case "3", "buscar_web", "web", "search":
+		return "buscar_web", true
+	case "4", "leer_pagina", "pagina", "url", "fetch":
+		return "leer_pagina", true
+	default:
+		return "", false
+	}
+}
+
+// SetTool activa o desactiva una herramienta concreta en el perfil activo.
+func (c *Config) SetTool(name string, enabled bool) bool {
+	norm, ok := NormalizeToolName(name)
+	if !ok {
+		return false
+	}
+	p := c.ActiveProfile()
+	switch norm {
+	case "guardar_error":
+		p.Tools.SaveError = enabled
+	case "buscar_errores":
+		p.Tools.SearchMemory = enabled
+	case "buscar_web":
+		p.Tools.WebSearch = enabled
+	case "leer_pagina":
+		p.Tools.FetchURL = enabled
+	}
+	p.SyncFlags()
+	if c.Profiles == nil {
+		c.Profiles = DefaultProfiles()
+	}
+	c.Profiles[p.Name] = p
+	return true
+}
+
+// SetAllTools activa o desactiva todas las herramientas del perfil activo de una vez.
+func (c *Config) SetAllTools(enabled bool) {
+	p := c.ActiveProfile()
+	p.Tools = ToolConfig{
+		SaveError:    enabled,
+		SearchMemory: enabled,
+		WebSearch:    enabled,
+		FetchURL:     enabled,
+	}
+	p.SyncFlags()
+	if c.Profiles == nil {
+		c.Profiles = DefaultProfiles()
+	}
+	c.Profiles[p.Name] = p
+}
+
+// ActiveToolsCount devuelve cuántas herramientas están activas (0 a 4).
+func (p Profile) ActiveToolsCount() int {
+	n := 0
+	if p.Tools.SaveError {
+		n++
+	}
+	if p.Tools.SearchMemory {
+		n++
+	}
+	if p.Tools.WebSearch {
+		n++
+	}
+	if p.Tools.FetchURL {
+		n++
+	}
+	return n
+}
+
 func buildFromEnv(envFile string, loaded bool) Config {
 	defaults := DefaultProfiles()
 	profiles := make(map[string]Profile, len(defaults))
 	for name, base := range defaults {
 		prefix := strings.ToUpper(name) + "_"
-		profiles[name] = Profile{
+		enableTools := envBool(prefix+"TOOLS", base.EnableTools)
+		enableWeb := envBool(prefix+"WEB", base.EnableWeb)
+		p := Profile{
 			Name:          base.Name,
 			Label:         base.Label,
 			Model:         envOr(prefix+"MODEL", envOr("LLAMA_MODEL", base.Model)),
@@ -146,8 +261,15 @@ func buildFromEnv(envFile string, loaded bool) Config {
 			TopP:          envFloat(prefix+"TOP_P", base.TopP),
 			MaxTokens:     envInt(prefix+"MAX_TOKENS", base.MaxTokens),
 			RepeatPenalty: envFloat(prefix+"REPEAT_PENALTY", base.RepeatPenalty),
-			EnableTools:   envBool(prefix+"TOOLS", base.EnableTools),
+			Tools: ToolConfig{
+				SaveError:    envBool(prefix+"TOOL_GUARDAR_ERROR", enableTools),
+				SearchMemory: envBool(prefix+"TOOL_BUSCAR_ERRORES", enableTools),
+				WebSearch:    envBool(prefix+"TOOL_BUSCAR_WEB", enableWeb),
+				FetchURL:     envBool(prefix+"TOOL_LEER_PAGINA", enableWeb),
+			},
 		}
+		p.SyncFlags()
+		profiles[name] = p
 	}
 
 	rawProfile := envOr("GOLLAMA_PROFILE", "charla")
@@ -156,16 +278,22 @@ func buildFromEnv(envFile string, loaded bool) Config {
 		activeProfile = "charla"
 	}
 
+	maxResults := envInt("GOLLAMA_WEB_MAX_RESULTS", 5)
+	if maxResults <= 0 || maxResults > 10 {
+		maxResults = 5
+	}
+
 	return Config{
-		EnvFile:    envFile,
-		EnvLoaded:  loaded,
-		Mode:       envOr("GOLLAMA_MODE", "both"),
-		ServerAddr: envOr("GOLLAMA_ADDR", ":8081"),
-		LlamaURL:   envOr("LLAMA_URL", "http://127.0.0.1:8080"),
-		APIKey:     os.Getenv("LLAMA_API_KEY"),
-		DataDir:    envOr("GOLLAMA_DATA_DIR", "./data"),
-		Profile:    activeProfile,
-		Profiles:   profiles,
+		EnvFile:       envFile,
+		EnvLoaded:     loaded,
+		Mode:          envOr("GOLLAMA_MODE", "both"),
+		ServerAddr:    envOr("GOLLAMA_ADDR", ":8081"),
+		LlamaURL:      envOr("LLAMA_URL", "http://127.0.0.1:8080"),
+		APIKey:        os.Getenv("LLAMA_API_KEY"),
+		DataDir:       envOr("GOLLAMA_DATA_DIR", "./data"),
+		WebMaxResults: maxResults,
+		Profile:       activeProfile,
+		Profiles:      profiles,
 	}
 }
 

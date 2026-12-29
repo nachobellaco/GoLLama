@@ -10,6 +10,7 @@ import dotenvGoRaw from '../../gollama/internal/config/dotenv.go?raw';
 import envRaw from '../../gollama/.env?raw';
 import envExampleRaw from '../../gollama/.env.example?raw';
 import readmeRaw from '../../gollama/README.md?raw';
+import websearchGoRaw from '../../gollama/internal/websearch/search.go?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
   moduleName: 'github.com/usuario/gollama',
@@ -1159,8 +1160,14 @@ export function generateGoProject(
     {
       path: 'internal/llama/client.go',
       language: 'go',
-      description: 'Cliente HTTP + SSE para llama.cpp con soporte de tool calling (guardar_error y buscar_errores).',
+      description: 'Cliente HTTP + SSE para llama.cpp con tool calling (memoria y búsqueda/lectura web).',
       content: clientGoRaw,
+    },
+    {
+      path: 'internal/websearch/search.go',
+      language: 'go',
+      description: 'Búsqueda web sin API key (DuckDuckGo HTML) y lector seguro de URLs públicas.',
+      content: websearchGoRaw,
     },
     {
       path: 'internal/memory/memory.go',
@@ -1179,19 +1186,19 @@ export function generateGoProject(
     {
       path: 'internal/server/handlers.go',
       language: 'go',
-      description: 'Rutas REST + SSE, perfiles /api/profiles, memoria con confirmación obligatoria y CORS.',
+      description: 'Rutas REST + SSE, perfiles, /api/tools, búsqueda web /api/web/* y memoria con confirmación obligatoria.',
       content: handlersGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
     {
       path: 'web/index.html',
       language: 'html',
-      description: 'Interfaz web mínima embebida con selector de perfil, recarga .env y tarjeta de confirmación.',
+      description: 'Interfaz web embebida con menú de herramientas, guía de comandos, perfiles y confirmación.',
       content: webHtmlRaw,
     },
     {
       path: 'internal/cli/tui.go',
       language: 'go',
-      description: 'Cliente interactivo de consola con /perfil, /recargar, /restablecer y memoria con [s/N].',
+      description: 'CLI con /ayuda, /herramientas (ahorro de tokens), /perfil, /buscar, /web y memoria con [s/N].',
       content: tuiGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
   ];

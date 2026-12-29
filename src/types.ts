@@ -8,6 +8,13 @@ export type GoProjectMode = 'both' | 'web' | 'cli';
 
 export type LocalConnectionStatus = 'idle' | 'checking' | 'connected' | 'error';
 
+export interface EnabledTools {
+  guardar_error: boolean;
+  buscar_errores: boolean;
+  buscar_web: boolean;
+  leer_pagina: boolean;
+}
+
 export interface ProfileSettings {
   id: ChatProfileId;
   label: string;
@@ -18,6 +25,7 @@ export interface ProfileSettings {
   repeatPenalty: number;
   systemPrompt: string;
   enableTools: boolean;
+  enabledTools?: EnabledTools;
 }
 
 export interface MemoryEntry {
@@ -41,6 +49,11 @@ export interface PendingMemoryProposal {
   source: 'assistant' | 'tool_call' | 'manual';
 }
 
+export interface WebSource {
+  title: string;
+  url: string;
+}
+
 export interface GenerationParams {
   temperature: number;
   topP: number;
@@ -49,6 +62,8 @@ export interface GenerationParams {
   stream: boolean;
   systemPrompt: string;
   useMemory: boolean;
+  useWebSearch: boolean;
+  enabledTools: EnabledTools;
 }
 
 export interface ChatMetrics {
@@ -66,6 +81,7 @@ export interface ChatMessage {
   content: string;
   createdAt: number;
   metrics?: ChatMetrics;
+  sources?: WebSource[];
   error?: boolean;
 }
 
