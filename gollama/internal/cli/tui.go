@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
@@ -40,24 +41,41 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 	reader := bufio.NewReader(os.Stdin)
 	history := []llama.Message{}
 
+	if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
+		fmt.Print(enableBracketedPaste)
+		defer fmt.Print(disableBracketedPaste)
+	}
+
 	fmt.Printf("GoLlama CLI conectado a %s\n", cfg.LlamaURL)
 	printActiveProfile(cfg)
-	fmt.Println("Escribe /ayuda para ver todos los comandos o /herramientas para activar/desactivar funciones y ahorrar tokens.")
+	fmt.Println("Escribe /ayuda para ver todos los comandos, /pegar para textos largos o /herramientas para ahorrar tokens.")
 	fmt.Println(strings.Repeat("-", 64))
 
 	for {
+		if ctx.Err() != nil {
+			fmt.Println("\nSesión cerrada por interrupción.")
+			return nil
+		}
+
 		active := cfg.ActiveProfile()
 		fmt.Printf("\n[%s] Tú > ", active.Name)
-		line, err := reader.ReadString('\n')
+		prompt, wasPasted, err := readPrompt(reader)
 		if err != nil {
 			return nil
 		}
-		prompt := strings.TrimSpace(line)
 		if prompt == "" {
 			continue
 		}
 
-		switch {
+		if wasPasted && (strings.Contains(prompt, "\n") || utf8.RuneCountInString(prompt) >= 200) {
+			fmt.Printf("[Texto pegado: %d líneas · %d caracteres — enviado como un solo mensaje]\n",
+				countLines(prompt), utf8.RuneCountInString(prompt))
+		}
+
+		isMultiline := wasPasted && strings.Contains(prompt, "\n")
+
+		if !isMultiline {
+			switch {
 		case prompt == "/salir" || prompt == "/exit" || prompt == "/quit":
 			fmt.Println("Sesión cerrada.")
 			return nil
@@ -177,13 +195,22 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		case prompt == "/guardar":
 			manualSave(reader, mem)
 			continue
+
+		case prompt == "/pegar" || prompt == "/paste" || prompt == "/multilinea":
+			pasted, ok := readMultilinePrompt(reader)
+			if !ok {
+				continue
+			}
+			prompt = pasted
+			isMultiline = true
+		}
 		}
 
 		active = cfg.ActiveProfile()
 		userPrompt := prompt
 		forceNoTools := false
 
-		if strings.HasPrefix(prompt, "/buscar ") {
+		if !isMultiline && strings.HasPrefix(prompt, "/buscar ") {
 			query := strings.TrimSpace(strings.TrimPrefix(prompt, "/buscar "))
 			if query == "" {
 				fmt.Println("Uso: /buscar <consulta>")
@@ -205,7 +232,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 			}
 			userPrompt = fmt.Sprintf("Pregunta del usuario: %s\n\n%s", query, websearch.FormatResultsForPrompt(query, results))
 			forceNoTools = true
-		} else if strings.HasPrefix(prompt, "/web ") {
+		} else if !isMultiline && strings.HasPrefix(prompt, "/web ") {
 			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web "))
 			parts := strings.SplitN(rest, " ", 2)
 			targetURL := strings.TrimSpace(parts[0])
@@ -260,6 +287,10 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 			fmt.Println()
 
 			if err != nil {
+				if ctx.Err() != nil {
+					fmt.Println("Inferencia cancelada. Sesión cerrada.")
+					return nil
+				}
 				fmt.Printf("Error de inferencia: %v\n", err)
 				history = history[:len(history)-1]
 				break
@@ -407,11 +438,13 @@ func printHelpMenu() {
 	fmt.Println("  /restablecer               Vuelve a los valores iniciales de fábrica y activa charla.")
 
 	fmt.Println("\n[Sesión y modelo]")
+	fmt.Println("  /pegar                     Modo multilínea para pegar/escribir textos largos (termina con /fin).")
 	fmt.Println("  /models                    Lista los modelos cargados en llama-server.")
 	fmt.Println("  /reset                     Borra el historial de la charla actual (conserva memoria y perfil).")
 	fmt.Println("  /ayuda                     Muestra este menú (alias: /help, /comandos, /?).")
 	fmt.Println("  /salir                     Cierra la aplicación (alias: /exit, /quit).")
-	fmt.Println("\nConsejo: desactivar herramientas innecesarias ahorra tokens en cada mensaje.")
+	fmt.Println("\nConsejo: al pegar varios párrafos se envían juntos en un solo mensaje; también puedes usar /pegar.")
+	fmt.Println("Desactivar herramientas innecesarias ahorra tokens en cada mensaje.")
 	fmt.Println("Los comandos /buscar y /web funcionan aunque las herramientas automáticas estén desactivadas.")
 }
 
@@ -577,3 +610,153 @@ func manualSave(reader *bufio.Reader, mem *memory.Store) {
 	}
 	fmt.Printf("Guardado en memoria (%s).\n", saved.ID)
 }
+
+const (
+	enableBracketedPaste  = "\x1b[?2004h"
+	disableBracketedPaste = "\x1b[?2004l"
+	pasteStartSeq         = "\x1b[200~"
+	pasteEndSeq           = "\x1b[201~"
+)
+
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+func consumePasteChunk(chunk string, buf *strings.Builder, inPaste, sawPaste *bool) {
+	remaining := chunk
+	for len(remaining) > 0 {
+		if !*inPaste {
+			idx := strings.Index(remaining, pasteStartSeq)
+			if idx == -1 {
+				buf.WriteString(remaining)
+				return
+			}
+			buf.WriteString(remaining[:idx])
+			remaining = remaining[idx+len(pasteStartSeq):]
+			*inPaste = true
+			*sawPaste = true
+		} else {
+			idx := strings.Index(remaining, pasteEndSeq)
+			if idx == -1 {
+				buf.WriteString(remaining)
+				return
+			}
+			buf.WriteString(remaining[:idx])
+			remaining = remaining[idx+len(pasteEndSeq):]
+			*inPaste = false
+		}
+	}
+}
+
+func drainBufferedPaste(reader *bufio.Reader) string {
+	var extra strings.Builder
+	for reader.Buffered() > 0 {
+		n := reader.Buffered()
+		chunk := make([]byte, n)
+		readN, err := reader.Read(chunk)
+		if readN > 0 {
+			extra.Write(chunk[:readN])
+		}
+		if err != nil {
+			break
+		}
+	}
+	return extra.String()
+}
+
+func stripPasteMarkers(s string) string {
+	s = strings.ReplaceAll(s, pasteStartSeq, "")
+	s = strings.ReplaceAll(s, pasteEndSeq, "")
+	return s
+}
+
+func normalizeNewlines(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return s
+}
+
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+func readPrompt(reader *bufio.Reader) (string, bool, error) {
+	var buf strings.Builder
+	inPaste := false
+	sawPaste := false
+
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			consumePasteChunk(line, &buf, &inPaste, &sawPaste)
+		}
+
+		if reader.Buffered() > 0 {
+			extra := drainBufferedPaste(reader)
+			if extra != "" {
+				sawPaste = true
+				consumePasteChunk(extra, &buf, &inPaste, &sawPaste)
+			}
+		}
+
+		if err != nil {
+			if buf.Len() > 0 {
+				break
+			}
+			return "", false, err
+		}
+
+		if inPaste {
+			continue
+		}
+		break
+	}
+
+	cleaned := strings.TrimSpace(normalizeNewlines(buf.String()))
+	return cleaned, sawPaste, nil
+}
+
+func readMultilinePrompt(reader *bufio.Reader) (string, bool) {
+	fmt.Println("\n--- Modo multilínea (/pegar) ---")
+	fmt.Println("Pega o escribe todo el texto (se permiten líneas en blanco).")
+	fmt.Println("Para enviar, escribe /fin en una línea aparte (o /cancelar para abortar).")
+
+	var lines []string
+	for {
+		line, err := reader.ReadString('\n')
+		cleaned := stripPasteMarkers(strings.TrimRight(normalizeNewlines(line), "\n"))
+		trimmed := strings.TrimSpace(cleaned)
+
+		if trimmed == "/cancelar" || trimmed == "/cancel" {
+			fmt.Println("Modo multilínea cancelado.")
+			return "", false
+		}
+		if trimmed == "/fin" || trimmed == "/end" || trimmed == "/enviar" {
+			break
+		}
+		if err != nil {
+			if cleaned != "" {
+				lines = append(lines, cleaned)
+			}
+			break
+		}
+		lines = append(lines, cleaned)
+	}
+
+	result := strings.TrimSpace(strings.Join(lines, "\n"))
+	if result == "" {
+		fmt.Println("No se ingresó texto.")
+		return "", false
+	}
+	fmt.Printf("[Texto multilínea listo: %d líneas · %d caracteres — enviado como un solo mensaje]\n",
+		countLines(result), utf8.RuneCountInString(result))
+	return result, true
+}
+

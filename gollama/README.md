@@ -44,6 +44,7 @@ go run . -mode web
 - `/guardar <nota>` — guardar nota rápida pidiendo confirmación `[s/N]`
 - `/guardar` — asistente paso a paso para guardar errores
 - `/olvidar <id>` — eliminar una entrada
+- `/pegar` — modo multilínea para pegar o escribir textos largos (termina con `/fin`)
 - `/models` — listar modelos de `llama-server`
 - `/reset` — limpiar historial de conversación actual
 - `/salir` — salir
