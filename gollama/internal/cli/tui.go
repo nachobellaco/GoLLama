@@ -360,6 +360,23 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 				instruction, filepath.Base(filePath), filePath, content,
 			)
 			forceNoTools = true
+		} else if !isMultiline && !strings.HasPrefix(prompt, "/") {
+			if targetURL, question, ok := extractDirectURLIntent(prompt); ok {
+				fmt.Printf("Consultando página: %s...\n", targetURL)
+				page, err := websearch.FetchURL(ctx, targetURL, 4000)
+				if err != nil {
+					fmt.Printf("Error leyendo la página: %v\n", err)
+					fmt.Println("No se respondió usando el modelo para evitar inventar contenido.")
+					continue
+				}
+				if page.Title != "" {
+					fmt.Printf("Página: %s (%s)\n", page.Title, page.URL)
+				} else {
+					fmt.Printf("Página: %s\n", page.URL)
+				}
+				userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, websearch.FormatPageForPrompt(page))
+				forceNoTools = true
+			}
 		}
 
 		history = append(history, llama.Message{Role: "user", Content: userPrompt})
@@ -1636,6 +1653,52 @@ func firstNonEmpty(a, b string) string {
 	}
 	return b
 }
+
+var (
+	reInlineHTTPURL = regexp.MustCompile(`https?://\S+`)
+	urlIntentVerbs  = []string{
+		"lee ", "leer ", "leeme ", "léeme ",
+		"resume ", "resumir ", "resumeme ", "resúmeme ",
+		"abre ", "abrir ", "consulta ", "consultar ",
+		"explica ", "explicar ", "revisa ", "revisar ",
+		"mira ", "analiza ", "analizar ",
+	}
+)
+
+func extractDirectURLIntent(prompt string) (targetURL, question string, ok bool) {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" {
+		return "", "", false
+	}
+	loc := reInlineHTTPURL.FindStringIndex(trimmed)
+	if loc == nil {
+		return "", "", false
+	}
+	rawURL := strings.TrimRight(trimmed[loc[0]:loc[1]], ".,;:!?)>]\"'")
+	if rawURL == "" {
+		return "", "", false
+	}
+
+	isBareURL := rawURL == strings.TrimRight(trimmed, ".,;:!?)>]\"'")
+	lower := strings.ToLower(trimmed)
+	hasVerb := false
+	for _, v := range urlIntentVerbs {
+		if strings.HasPrefix(lower, v) {
+			hasVerb = true
+			break
+		}
+	}
+	if !isBareURL && !hasVerb {
+		return "", "", false
+	}
+
+	extra := strings.TrimSpace(trimmed[:loc[0]] + " " + trimmed[loc[1]:])
+	if isBareURL || extra == "" {
+		extra = "Resume los datos principales de esta página en español."
+	}
+	return rawURL, extra, true
+}
+
 
 
 

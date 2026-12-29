@@ -426,6 +426,11 @@ func FetchURL(ctx context.Context, rawURL string, maxChars int) (PageContent, er
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable {
+		if page, ok := tryMediaWikiAPI(ctx, client, rawURL, maxChars); ok {
+			return page, nil
+		}
+	}
 	if resp.StatusCode >= 400 {
 		return PageContent{}, fmt.Errorf("la página respondió estado %d", resp.StatusCode)
 	}
@@ -440,6 +445,12 @@ func FetchURL(ctx context.Context, rawURL string, maxChars int) (PageContent, er
 		return PageContent{}, err
 	}
 	raw := string(rawBytes)
+
+	if strings.Contains(strings.ToLower(raw[:min(len(raw), 1024)]), "just a moment") {
+		if page, ok := tryMediaWikiAPI(ctx, client, rawURL, maxChars); ok {
+			return page, nil
+		}
+	}
 
 	title := ""
 	if tm := reTitle.FindStringSubmatch(raw); len(tm) >= 2 {
@@ -463,6 +474,92 @@ func FetchURL(ctx context.Context, rawURL string, maxChars int) (PageContent, er
 		Title: title,
 		Text:  text,
 	}, nil
+}
+
+func buildMediaWikiAPIURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	isFandom := strings.HasSuffix(host, ".fandom.com") || host == "fandom.com"
+	isWiki := strings.HasSuffix(host, ".wikipedia.org") || strings.HasSuffix(host, ".wiktionary.org")
+	if !isFandom && !isWiki {
+		return ""
+	}
+
+	escPath := u.EscapedPath()
+	idx := strings.Index(escPath, "/wiki/")
+	if idx == -1 {
+		return ""
+	}
+	prefix := strings.TrimSuffix(escPath[:idx], "/")
+	pageRaw := strings.TrimPrefix(escPath[idx:], "/wiki/")
+	pageTitle, err := url.PathUnescape(pageRaw)
+	if err != nil || strings.TrimSpace(pageTitle) == "" {
+		return ""
+	}
+
+	apiBase := prefix
+	if isWiki && apiBase == "" {
+		apiBase = "/w"
+	}
+	return fmt.Sprintf("https://%s%s/api.php?action=parse&page=%s&prop=text&format=json&formatversion=2&redirects=1",
+		u.Host, apiBase, url.QueryEscape(pageTitle))
+}
+
+func tryMediaWikiAPI(ctx context.Context, client *http.Client, originalURL string, maxChars int) (PageContent, bool) {
+	apiURL := buildMediaWikiAPIURL(originalURL)
+	if apiURL == "" {
+		return PageContent{}, false
+	}
+	if err := validatePublicURL(ctx, apiURL); err != nil {
+		return PageContent{}, false
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return PageContent{}, false
+	}
+	req.Header.Set("User-Agent", browserUserAgent)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Language", acceptLangES)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return PageContent{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return PageContent{}, false
+	}
+
+	var payload struct {
+		Parse struct {
+			Title string `json:"title"`
+			Text  string `json:"text"`
+		} `json:"parse"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&payload); err != nil {
+		return PageContent{}, false
+	}
+	if strings.TrimSpace(payload.Parse.Text) == "" {
+		return PageContent{}, false
+	}
+
+	text := cleanHTML(payload.Parse.Text)
+	if text == "" {
+		return PageContent{}, false
+	}
+	if len([]rune(text)) > maxChars {
+		runes := []rune(text)
+		text = string(runes[:maxChars]) + "…"
+	}
+	return PageContent{
+		URL:   originalURL,
+		Title: strings.TrimSpace(payload.Parse.Title),
+		Text:  text,
+	}, true
 }
 
 // FormatResultsForPrompt formatea resultados de búsqueda para inyectar contexto conciso al modelo.

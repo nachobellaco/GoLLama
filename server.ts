@@ -471,6 +471,11 @@ async function fetchPublicWebPage(rawUrl: string, maxChars = 4000): Promise<{ ur
     break;
   }
 
+  if (resp && (resp.status === 403 || resp.status === 503)) {
+    const wikiPage = await tryMediaWikiApi(currentUrl, maxChars);
+    if (wikiPage) return wikiPage;
+  }
+
   if (!resp || !resp.ok) {
     throw new Error(`No se pudo abrir la página (estado ${resp?.status ?? 'desconocido'}).`);
   }
@@ -481,6 +486,11 @@ async function fetchPublicWebPage(rawUrl: string, maxChars = 4000): Promise<{ ur
   }
 
   const raw = await readLimitedText(resp);
+  if (raw.slice(0, 1024).toLowerCase().includes('just a moment')) {
+    const wikiPage = await tryMediaWikiApi(currentUrl, maxChars);
+    if (wikiPage) return wikiPage;
+  }
+
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
   const title = titleMatch ? stripTags(titleMatch[1]) : '';
   const isHtml = contentType.includes('html') || /<html|<body/i.test(raw.slice(0, 512));
@@ -489,6 +499,65 @@ async function fetchPublicWebPage(rawUrl: string, maxChars = 4000): Promise<{ ur
   const text = fullText.length > limit ? `${fullText.slice(0, limit)}…` : fullText;
 
   return { url: currentUrl, title, text };
+}
+
+function buildMediaWikiApiUrl(rawUrl: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const host = u.hostname.toLowerCase();
+  const isFandom = host.endsWith('.fandom.com') || host === 'fandom.com';
+  const isWiki = host.endsWith('.wikipedia.org') || host.endsWith('.wiktionary.org');
+  if (!isFandom && !isWiki) return null;
+
+  const idx = u.pathname.indexOf('/wiki/');
+  if (idx === -1) return null;
+  const prefix = u.pathname.slice(0, idx).replace(/\/+$/, '');
+  const rawPage = u.pathname.slice(idx + '/wiki/'.length);
+  let pageTitle = rawPage;
+  try {
+    pageTitle = decodeURIComponent(rawPage);
+  } catch {
+    return null;
+  }
+  if (!pageTitle.trim()) return null;
+
+  const apiBase = isWiki && !prefix ? '/w' : prefix;
+  return `https://${u.host}${apiBase}/api.php?action=parse&page=${encodeURIComponent(pageTitle)}&prop=text&format=json&formatversion=2&redirects=1`;
+}
+
+async function tryMediaWikiApi(originalUrl: string, maxChars: number): Promise<{ url: string; title: string; text: string } | null> {
+  const apiUrl = buildMediaWikiApiUrl(originalUrl);
+  if (!apiUrl) return null;
+  try {
+    await validatePublicUrl(apiUrl);
+    const resp = await fetch(apiUrl, {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'application/json',
+        'Accept-Language': ACCEPT_LANG_ES,
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { parse?: { title?: string; text?: string } };
+    const html = data.parse?.text || '';
+    if (!html.trim()) return null;
+    const fullText = stripHtmlDocument(html);
+    if (!fullText) return null;
+    const limit = Math.min(12000, Math.max(500, maxChars));
+    const text = fullText.length > limit ? `${fullText.slice(0, limit)}…` : fullText;
+    return {
+      url: originalUrl,
+      title: (data.parse?.title || '').trim(),
+      text,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function extractSourcesFromSteps(steps: unknown): WebSource[] {
