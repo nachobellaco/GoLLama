@@ -1398,6 +1398,8 @@ func runAgentExecutionLoop(ctx context.Context, reader *bufio.Reader, cfg *confi
 		plan.Goal, maxLoops, sleepDur, cfg.SandboxEnabled)
 
 	executed := 0
+	executedScripts := make(map[string]bool)
+	lastScriptSummary := ""
 	for i := range plan.Tasks {
 		if executed >= maxLoops {
 			fmt.Printf("\nSe alcanzó el límite de %d bucles (AGENT_MAX_LOOPS). Usa /ejecutar para continuar.\n", maxLoops)
@@ -1433,11 +1435,15 @@ func runAgentExecutionLoop(ctx context.Context, reader *bufio.Reader, cfg *confi
 		memQuery := task.Title + " " + task.Script
 		memBlock := mem.FormatSystemBlockWithEmbedder(ctx, router.embedder(cfg), memQuery, 6)
 
-		// Si la tarea apunta a un script existente y el sandbox está activo, lo ejecutamos de forma segura.
-		if task.Script != "" && cfg.SandboxEnabled {
+		// Si la tarea apunta a un script existente (y no es una tarea de escritura/creación ni ya fue ejecutado),
+		// lo ejecutamos de forma segura dentro del sandbox.
+		lowerTitle := strings.ToLower(task.Title)
+		isWriteTask := strings.HasPrefix(lowerTitle, "escribir ") || strings.HasPrefix(lowerTitle, "crear ") || strings.HasPrefix(lowerTitle, "generar ")
+		if task.Script != "" && cfg.SandboxEnabled && !isWriteTask && !executedScripts[task.Script] {
 			safeRoot, rootErr := sandbox.ResolveSafeRoot(cfg.SandboxDir)
 			if rootErr == nil {
 				if _, valErr := sandbox.ValidateScriptPath(safeRoot, task.Script, cfg.SandboxAllowedExt); valErr == nil {
+					executedScripts[task.Script] = true
 					fmt.Printf("Ejecutando script seguro: %s (timeout %ds)...\n", task.Script, cfg.SandboxTimeoutSec)
 					runRes := sandbox.RunScript(ctx, sandbox.RunOptions{
 						SafeRoot:       safeRoot,
@@ -1451,6 +1457,8 @@ func runAgentExecutionLoop(ctx context.Context, reader *bufio.Reader, cfg *confi
 						if runRes.Output != "" {
 							fmt.Printf("Salida:\n%s\n", runRes.Output)
 						}
+						lastScriptSummary = fmt.Sprintf("Script %s ejecutado correctamente (%s). Salida:\n%s",
+							task.Script, runRes.Duration.Round(time.Millisecond), runRes.Output)
 						task.Status = "ok"
 						task.Result = "OK: " + truncateOneLine(runRes.Output, 160)
 						_ = planStore.Save(plan)
@@ -1468,6 +1476,8 @@ func runAgentExecutionLoop(ctx context.Context, reader *bufio.Reader, cfg *confi
 					if runRes.Err != nil {
 						errSummary = runRes.Err.Error()
 					}
+					lastScriptSummary = fmt.Sprintf("Script %s falló (código %d): %s\nSalida:\n%s",
+						task.Script, runRes.ExitCode, errSummary, runRes.Output)
 					fmt.Printf("Error ejecutando %s (código %d): %s\n", task.Script, runRes.ExitCode, errSummary)
 					if runRes.Output != "" {
 						fmt.Printf("Salida/Error:\n%s\n", runRes.Output)
@@ -1533,8 +1543,11 @@ func runAgentExecutionLoop(ctx context.Context, reader *bufio.Reader, cfg *confi
 			}
 		}
 
-		// Tarea de razonamiento, redacción o generación de script.
+		// Tarea de razonamiento, redacción, revisión o generación de script.
 		taskPrompt := fmt.Sprintf("Objetivo general: %s\nTarea #%d: %s", plan.Goal, task.ID, task.Title)
+		if lastScriptSummary != "" && role == "agente" {
+			taskPrompt += "\n\nResultado real del sandbox:\n" + lastScriptSummary
+		}
 		if task.Script != "" {
 			taskPrompt += fmt.Sprintf("\nArchivo sugerido en sandbox: %s (si entregas código, inclúyelo en un único bloque ``` ... ```).", task.Script)
 		}

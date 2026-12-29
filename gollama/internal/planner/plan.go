@@ -178,7 +178,7 @@ func ParseTasksFromLLM(goal, raw string) *Plan {
 			continue
 		}
 		title := strings.TrimSpace(m[2])
-		if isPlaceholderText(title) || title == "" {
+		if isPlaceholderText(title) || isJunkTaskTitle(title) {
 			continue
 		}
 		parsed = append(parsed, Task{
@@ -189,18 +189,20 @@ func ParseTasksFromLLM(goal, raw string) *Plan {
 			Status: "pendiente",
 		})
 	}
-	if len(parsed) > 0 {
+	if len(parsed) >= 2 {
 		plan.Tasks = normalizeTasks(parsed, goal)
-		return plan
+		if len(plan.Tasks) >= 2 && !isWeakPlan(plan.Tasks) {
+			return plan
+		}
 	}
 
-	// 4. Respaldo inteligente: si el modelo devolvió texto vacío o placeholders copiados,
+	// 4. Respaldo inteligente: si el modelo devolvió texto vacío, placeholders o fragmentos de código,
 	// armamos un plan real directamente desde el objetivo del usuario.
 	plan.Tasks = buildFallbackPlan(goal)
 	return plan
 }
 
-// BuildFallbackPlan construye un plan concreto cuando el modelo no devuelve tareas válidas.
+// buildFallbackPlan construye un plan concreto cuando el modelo no devuelve tareas válidas.
 func buildFallbackPlan(goal string) []Task {
 	goal = strings.TrimSpace(goal)
 	script := extractGoalScript(goal)
@@ -243,7 +245,7 @@ func normalizeTasks(items []Task, goal string) []Task {
 	out := make([]Task, 0, len(items))
 	for _, t := range items {
 		title := strings.TrimSpace(t.Title)
-		if title == "" || isPlaceholderText(title) {
+		if title == "" || isPlaceholderText(title) || isJunkTaskTitle(title) {
 			continue
 		}
 		role := strings.ToLower(strings.TrimSpace(t.Role))
@@ -259,7 +261,8 @@ func normalizeTasks(items []Task, goal string) []Task {
 		if script == "" {
 			script = extractGoalScript(title)
 		}
-		if script == "" && role == "programador" && goalScript != "" {
+		// Solo heredar el script del objetivo en tareas que realmente hablan de escribir/ejecutar ese archivo.
+		if script == "" && role == "programador" && goalScript != "" && isWriteOrRunTask(title) {
 			script = goalScript
 		}
 		status := strings.ToLower(strings.TrimSpace(t.Status))
@@ -284,11 +287,48 @@ func isWeakPlan(tasks []Task) bool {
 		return true
 	}
 	for _, t := range tasks {
-		if !isPlaceholderText(t.Title) {
+		if !isPlaceholderText(t.Title) && !isJunkTaskTitle(t.Title) {
 			return false
 		}
 	}
 	return true
+}
+
+func isJunkTaskTitle(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	// Quitar comillas invertidas envolventes si el modelo devolvió solo un fragmento de código.
+	unwrapped := strings.TrimSpace(strings.Trim(trimmed, "`"))
+	lower := strings.ToLower(unwrapped)
+	if len([]rune(unwrapped)) < 12 {
+		return true
+	}
+	// Nombres de herramientas internas no son tareas válidas.
+	for _, toolName := range []string{"guardar_error", "buscar_errores", "buscar_web", "leer_pagina"} {
+		if lower == toolName {
+			return true
+		}
+	}
+	// Fragmentos literales de código (Python/Go/JS) en vez de descripción de tarea.
+	for _, codePrefix := range []string{"def ", "return ", "print(", "import ", "from ", "class ", "func ", "const ", "let ", "var ", "try:", "except ", "if __name__"} {
+		if strings.HasPrefix(lower, codePrefix) {
+			return true
+		}
+	}
+	// Si toda la línea está envuelta entre backticks y contiene paréntesis, casi seguro es código literal.
+	if strings.HasPrefix(trimmed, "`") && strings.HasSuffix(trimmed, "`") && (strings.Contains(unwrapped, "(") || strings.Contains(unwrapped, ":")) {
+		return true
+	}
+	return false
+}
+
+func isWriteOrRunTask(title string) bool {
+	lower := strings.ToLower(title)
+	for _, kw := range []string{"escrib", "crear", "crea ", "generar", "genera ", "ejecut", "probar", "prueba", "correr", "run", "test", "implement", "correg"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func isPlaceholderText(s string) bool {
