@@ -2,10 +2,13 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -48,7 +51,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 
 	fmt.Printf("GoLlama CLI conectado a %s\n", cfg.LlamaURL)
 	printActiveProfile(cfg)
-	fmt.Println("Escribe /ayuda para ver todos los comandos, /pegar para textos largos o /herramientas para ahorrar tokens.")
+	fmt.Println("Escribe /ayuda para ver todos los comandos, /archivo <ruta> [orden] para leer archivos o /herramientas para ahorrar tokens.")
 	fmt.Println(strings.Repeat("-", 64))
 
 	for {
@@ -203,6 +206,10 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 			}
 			prompt = pasted
 			isMultiline = true
+
+		case prompt == "/archivo" || prompt == "/leer" || prompt == "/file":
+			printArchivoUsage()
+			continue
 		}
 		}
 
@@ -252,6 +259,40 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 				fmt.Printf("Página: %s\n", page.URL)
 			}
 			userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, websearch.FormatPageForPrompt(page))
+			forceNoTools = true
+		} else if !isMultiline && (strings.HasPrefix(prompt, "/archivo ") || strings.HasPrefix(prompt, "/leer ") || strings.HasPrefix(prompt, "/file ")) {
+			rest := prompt
+			switch {
+			case strings.HasPrefix(rest, "/archivo "):
+				rest = strings.TrimPrefix(rest, "/archivo ")
+			case strings.HasPrefix(rest, "/leer "):
+				rest = strings.TrimPrefix(rest, "/leer ")
+			default:
+				rest = strings.TrimPrefix(rest, "/file ")
+			}
+			filePath, instruction := parsePathAndInstruction(rest)
+			if filePath == "" {
+				printArchivoUsage()
+				continue
+			}
+			if instruction == "" {
+				instruction = "Resume los puntos principales de este archivo en español."
+			}
+			content, totalRunes, truncated, err := readLocalTextFile(filePath, maxFilePromptChars)
+			if err != nil {
+				fmt.Printf("Error leyendo el archivo: %v\n", err)
+				continue
+			}
+			if truncated {
+				fmt.Printf("Archivo cargado: %s (%d de %d caracteres, truncado para caber en contexto).\n",
+					filepath.Base(filePath), maxFilePromptChars, totalRunes)
+			} else {
+				fmt.Printf("Archivo cargado: %s (%d caracteres).\n", filepath.Base(filePath), totalRunes)
+			}
+			userPrompt = fmt.Sprintf(
+				"Indicación del usuario: %s\n\nContenido del archivo %q (%s):\n---\n%s\n---\n\nResponde a la indicación del usuario basándote en el contenido del archivo anterior sin inventar datos que no aparezcan.",
+				instruction, filepath.Base(filePath), filePath, content,
+			)
 			forceNoTools = true
 		}
 
@@ -438,12 +479,14 @@ func printHelpMenu() {
 	fmt.Println("  /restablecer               Vuelve a los valores iniciales de fábrica y activa charla.")
 
 	fmt.Println("\n[Sesión y modelo]")
+	fmt.Println("  /archivo <ruta> [orden]    Lee un archivo local de texto y responde tu orden (alias: /leer, /file).")
+	fmt.Println("                             Ej: /archivo ./guia.txt resumelo en 3 puntos")
 	fmt.Println("  /pegar                     Modo multilínea para pegar/escribir textos largos (termina con /fin).")
 	fmt.Println("  /models                    Lista los modelos cargados en llama-server.")
 	fmt.Println("  /reset                     Borra el historial de la charla actual (conserva memoria y perfil).")
 	fmt.Println("  /ayuda                     Muestra este menú (alias: /help, /comandos, /?).")
 	fmt.Println("  /salir                     Cierra la aplicación (alias: /exit, /quit).")
-	fmt.Println("\nConsejo: al pegar varios párrafos se envían juntos en un solo mensaje; también puedes usar /pegar.")
+	fmt.Println("\nConsejo: usa /archivo para documentos largos (si la ruta tiene espacios, ponla entre comillas).")
 	fmt.Println("Desactivar herramientas innecesarias ahorra tokens en cada mensaje.")
 	fmt.Println("Los comandos /buscar y /web funcionan aunque las herramientas automáticas estén desactivadas.")
 }
@@ -759,4 +802,123 @@ func readMultilinePrompt(reader *bufio.Reader) (string, bool) {
 		countLines(result), utf8.RuneCountInString(result))
 	return result, true
 }
+
+const (
+	maxFileReadBytes   = 256 * 1024 // 256 KB máx. leídos de disco
+	maxFilePromptChars = 12000      // ~3k tokens aprox. para no desbordar contexto
+)
+
+func printArchivoUsage() {
+	fmt.Println("Uso: /archivo <ruta> [orden]  (alias: /leer, /file)")
+	fmt.Println("Ejemplos:")
+	fmt.Println("  /archivo ./guia.txt resumelo en 3 puntos")
+	fmt.Println("  /archivo \"~/Documentos/mi guia.md\" saca las ideas principales")
+	fmt.Println("  /archivo ./notas.txt")
+}
+
+func expandHomePath(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func parsePathAndInstruction(input string) (string, string) {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return "", ""
+	}
+
+	var pathBuf strings.Builder
+	i := 0
+	if s[0] == '"' || s[0] == '\'' {
+		quote := s[0]
+		i++
+		for i < len(s) {
+			if s[i] == quote {
+				i++
+				break
+			}
+			pathBuf.WriteByte(s[i])
+			i++
+		}
+	} else {
+		for i < len(s) {
+			ch := s[i]
+			if ch == '\\' && i+1 < len(s) && s[i+1] == ' ' {
+				pathBuf.WriteByte(' ')
+				i += 2
+				continue
+			}
+			if ch == ' ' || ch == '\t' {
+				break
+			}
+			pathBuf.WriteByte(ch)
+			i++
+		}
+	}
+
+	filePath := expandHomePath(strings.TrimSpace(pathBuf.String()))
+	instruction := strings.TrimSpace(s[i:])
+	return filePath, instruction
+}
+
+func readLocalTextFile(rawPath string, maxChars int) (content string, totalRunes int, truncated bool, err error) {
+	if strings.ContainsRune(rawPath, 0) {
+		return "", 0, false, fmt.Errorf("ruta inválida")
+	}
+
+	cleanPath := filepath.Clean(rawPath)
+	info, err := os.Stat(cleanPath)
+	if err != nil {
+		return "", 0, false, fmt.Errorf("no se pudo acceder a %q: %w", cleanPath, err)
+	}
+	if info.IsDir() {
+		return "", 0, false, fmt.Errorf("la ruta %q es una carpeta, no un archivo", cleanPath)
+	}
+
+	f, err := os.Open(cleanPath)
+	if err != nil {
+		return "", 0, false, fmt.Errorf("no se pudo abrir %q: %w", cleanPath, err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxFileReadBytes))
+	if err != nil {
+		return "", 0, false, fmt.Errorf("error leyendo %q: %w", cleanPath, err)
+	}
+	if len(data) == 0 {
+		return "", 0, false, fmt.Errorf("el archivo %q está vacío", cleanPath)
+	}
+
+	sample := data
+	if len(sample) > 4096 {
+		sample = sample[:4096]
+	}
+	if bytes.IndexByte(sample, 0) != -1 {
+		return "", 0, false, fmt.Errorf("el archivo parece binario; solo se admiten archivos de texto plano")
+	}
+
+	text := strings.TrimSpace(normalizeNewlines(string(data)))
+	if text == "" {
+		return "", 0, false, fmt.Errorf("el archivo %q no contiene texto legible", cleanPath)
+	}
+
+	runes := []rune(text)
+	totalRunes = len(runes)
+	if info.Size() > maxFileReadBytes {
+		truncated = true
+	}
+	if maxChars > 0 && len(runes) > maxChars {
+		text = string(runes[:maxChars]) + "…"
+		truncated = true
+	}
+	return text, totalRunes, truncated, nil
+}
+
 

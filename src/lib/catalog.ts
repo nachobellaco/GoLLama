@@ -165,6 +165,19 @@ export const COMMAND_CATALOG: CommandCatalogItem[] = [
   },
   {
     category: 'Sesión y modelo',
+    syntax: '/archivo <ruta> [orden]',
+    description: 'Lee un archivo local de texto (admite comillas y ~/) y ejecuta tu orden sobre su contenido (alias: /leer, /file).',
+    example: '/archivo ./guia.txt resumelo en 3 puntos',
+    scope: 'Solo CLI',
+  },
+  {
+    category: 'Sesión y modelo',
+    syntax: '/pegar',
+    description: 'Modo multilínea para pegar o escribir textos largos y enviarlos juntos con /fin.',
+    scope: 'Solo CLI',
+  },
+  {
+    category: 'Sesión y modelo',
     syntax: '/models',
     description: 'Lista los modelos disponibles cargados actualmente en tu llama-server.',
     scope: 'Solo CLI',
