@@ -106,7 +106,11 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&nbsp;/g, ' ')
     .replace(/&#(\d+);/g, (_m, dec) => {
       const code = Number(dec);
-      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
     });
 }
 
@@ -232,50 +236,212 @@ async function readLimitedText(resp: globalThis.Response, maxBytes = 1024 * 1024
   return new TextDecoder('utf-8', { fatal: false }).decode(merged);
 }
 
-async function searchWebDuckDuckGo(query: string, maxResults = 5): Promise<WebSearchResult[]> {
-  const cleanQuery = query.trim();
-  if (!cleanQuery) return [];
-  const limit = Math.min(8, Math.max(1, maxResults));
-  const endpoint = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`;
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const ACCEPT_HTML = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+const ACCEPT_LANG_ES = 'es-ES,es;q=0.9,en;q=0.8';
 
-  const resp = await fetch(endpoint, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; GoLlama/1.0)',
-      'Accept-Language': 'es-ES,es;q=0.9,en;q=0.7',
-    },
-    signal: AbortSignal.timeout(12000),
-  });
-  if (!resp.ok) {
-    throw new Error(`El buscador web respondió estado ${resp.status}.`);
-  }
+function extractHtmlAttr(attrs: string, name: string): string {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]+)"|'([^']+)')`, 'i');
+  const m = re.exec(attrs);
+  return m ? m[1] || m[2] || '' : '';
+}
 
-  const body = await readLimitedText(resp);
-  const linkRegex = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  const matches: Array<{ index: number; end: number; href: string; title: string }> = [];
+function hasCssClass(classAttr: string, target: string): boolean {
+  return classAttr.split(/\s+/).some((cls) => cls === target);
+}
+
+function isDdgChallenge(body: string): boolean {
+  const lower = body.toLowerCase();
+  return (
+    lower.includes('anomaly-modal') ||
+    lower.includes('challenge-form') ||
+    lower.includes('cc=botnet') ||
+    lower.includes('unfortunately, bots use duckduckgo too')
+  );
+}
+
+function parseDdgHtml(body: string, linkClass: string, snippetRegex: RegExp, maxResults: number): WebSearchResult[] {
+  const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  const matched: Array<{ start: number; end: number; href: string; title: string }> = [];
   let m: RegExpExecArray | null;
-  while ((m = linkRegex.exec(body)) !== null && matches.length < limit * 2) {
-    matches.push({
-      index: m.index,
+  while ((m = anchorRegex.exec(body)) !== null && matched.length < maxResults * 2) {
+    const attrs = m[1];
+    const cls = extractHtmlAttr(attrs, 'class');
+    if (!hasCssClass(cls, linkClass)) continue;
+    const href = decodeHtmlEntities(extractHtmlAttr(attrs, 'href'));
+    const title = stripTags(m[2]);
+    if (!href || !title) continue;
+    matched.push({
+      start: m.index,
       end: m.index + m[0].length,
-      href: m[1],
-      title: stripTags(m[2]),
+      href,
+      title,
     });
   }
 
   const results: WebSearchResult[] = [];
-  for (let i = 0; i < matches.length && results.length < limit; i++) {
-    const item = matches[i];
+  for (let i = 0; i < matched.length && results.length < maxResults; i++) {
+    const item = matched[i];
     const targetUrl = unwrapDdgUrl(item.href);
-    if (!targetUrl || !/^https?:\/\//i.test(targetUrl) || !item.title) continue;
-    const segEnd = i + 1 < matches.length ? matches[i + 1].index : body.length;
-    const segment = body.slice(item.end, segEnd);
-    const snippetMatch = /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/i.exec(segment);
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) continue;
+    const segEnd = i + 1 < matched.length ? matched[i + 1].start : body.length;
+    const segment = segEnd > item.end ? body.slice(item.end, segEnd) : '';
+    const snippetMatch = snippetRegex.exec(segment);
     results.push({
       title: item.title,
       url: targetUrl,
       snippet: snippetMatch ? stripTags(snippetMatch[1]) : '',
     });
   }
+  return results;
+}
+
+const CURRENCY_PATTERNS: Array<{ code: string; re: RegExp }> = [
+  { code: 'EUR', re: /\b(?:eur|euros?)\b/ },
+  { code: 'USD', re: /\b(?:usd|dolares?(?: americanos?| estadounidenses?)?|dollars?)\b/ },
+  { code: 'GBP', re: /\b(?:gbp|libras?(?: esterlinas?)?|pounds?)\b/ },
+  { code: 'JPY', re: /\b(?:jpy|yenes?|yen)\b/ },
+  { code: 'CHF', re: /\b(?:chf|francos?(?: suizos?)?)\b/ },
+  { code: 'MXN', re: /\b(?:mxn|pesos? mexicanos?)\b/ },
+  { code: 'BRL', re: /\b(?:brl|reales?(?: brasilenos?)?)\b/ },
+  { code: 'CAD', re: /\b(?:cad|dolares? canadienses?)\b/ },
+  { code: 'AUD', re: /\b(?:aud|dolares? australianos?)\b/ },
+];
+
+const FX_INTENT_RE =
+  /\b(?:precio|valor|cotizacion|cambio|cuanto|cuantos|equivalente|equivale|vale|convertir|conversion|tasa|hoy|actual|en|a)\b/;
+
+function foldSpanishAccents(input: string): string {
+  return input
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function detectCurrencyPair(query: string): { from: string; to: string } | null {
+  const norm = foldSpanishAccents(query);
+  if (!FX_INTENT_RE.test(norm)) return null;
+
+  const found: Array<{ code: string; pos: number }> = [];
+  const seen = new Set<string>();
+
+  for (const cp of CURRENCY_PATTERNS) {
+    const match = cp.re.exec(norm);
+    if (!match || seen.has(cp.code)) continue;
+    if (
+      cp.code === 'USD' &&
+      (norm.includes('dolar canadiense') ||
+        norm.includes('dolares canadienses') ||
+        norm.includes('dolar australiano') ||
+        norm.includes('dolares australianos'))
+    ) {
+      const stripped = norm
+        .replace(/dolares canadienses|dolar canadiense|dolares australianos|dolar australiano/g, '');
+      if (!cp.re.test(stripped)) continue;
+    }
+    seen.add(cp.code);
+    found.push({ code: cp.code, pos: match.index });
+  }
+
+  if (found.length !== 2) return null;
+  found.sort((a, b) => a.pos - b.pos);
+  return { from: found[0].code, to: found[1].code };
+}
+
+async function tryCurrencyLookup(query: string): Promise<WebSearchResult | null> {
+  const pair = detectCurrencyPair(query);
+  if (!pair) return null;
+  const apiUrl = `https://api.frankfurter.app/latest?from=${encodeURIComponent(pair.from)}&to=${encodeURIComponent(pair.to)}`;
+  try {
+    const resp = await fetch(apiUrl, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': BROWSER_USER_AGENT,
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { date?: string; rates?: Record<string, number> };
+    const rate = data.rates?.[pair.to];
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return null;
+    const inverse = 1 / rate;
+    const dateStr = data.date || 'última disponible';
+    return {
+      title: `Tipo de cambio actual: 1 ${pair.from} = ${rate.toFixed(4)} ${pair.to}`,
+      url: apiUrl,
+      snippet: `Cotización de referencia oficial (BCE vía Frankfurter, fecha ${dateStr}): 1 ${pair.from} equivale a ${rate.toFixed(4)} ${pair.to} (1 ${pair.to} = ${inverse.toFixed(4)} ${pair.from}).`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function searchWebDuckDuckGo(query: string, maxResults = 5): Promise<WebSearchResult[]> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return [];
+  const limit = Math.min(8, Math.max(1, maxResults));
+
+  const results: WebSearchResult[] = [];
+  const fx = await tryCurrencyLookup(cleanQuery);
+  if (fx) results.push(fx);
+
+  const webLimit = limit - results.length;
+  if (webLimit <= 0) return results;
+
+  const endpoints = [
+    {
+      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}&kl=es-es`,
+      linkClass: 'result__a',
+      snippetRegex: /<(?:a|div)\b[^>]*class\s*=\s*["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div)>/i,
+    },
+    {
+      url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(cleanQuery)}&kl=es-es`,
+      linkClass: 'result-link',
+      snippetRegex: /<td\b[^>]*class\s*=\s*["'][^"']*result-snippet[^"']*["'][^>]*>([\s\S]*?)<\/td>/i,
+    },
+  ];
+
+  let lastError: Error | null = null;
+  let challenged = false;
+
+  for (const ep of endpoints) {
+    try {
+      const resp = await fetch(ep.url, {
+        headers: {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: ACCEPT_HTML,
+          'Accept-Language': ACCEPT_LANG_ES,
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (resp.status === 202) {
+        challenged = true;
+        continue;
+      }
+      if (!resp.ok) {
+        lastError = new Error(`El buscador web respondió estado ${resp.status}.`);
+        continue;
+      }
+      const body = await readLimitedText(resp);
+      if (isDdgChallenge(body)) {
+        challenged = true;
+        continue;
+      }
+      const items = parseDdgHtml(body, ep.linkClass, ep.snippetRegex, webLimit);
+      if (items.length > 0) {
+        return [...results, ...items];
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  if (results.length > 0) return results;
+  if (challenged) {
+    throw new Error('El buscador pidió verificación antibot (estado 202); intenta de nuevo en unos segundos o usa /web <url>.');
+  }
+  if (lastError) throw lastError;
   return results;
 }
 
@@ -288,9 +454,9 @@ async function fetchPublicWebPage(rawUrl: string, maxChars = 4000): Promise<{ ur
     resp = await fetch(currentUrl, {
       redirect: 'manual',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; GoLlama/1.0)',
+        'User-Agent': BROWSER_USER_AGENT,
         Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
-        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.7',
+        'Accept-Language': ACCEPT_LANG_ES,
       },
       signal: AbortSignal.timeout(12000),
     });
