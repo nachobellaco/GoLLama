@@ -15,6 +15,7 @@ import {
   Conversation,
   GenerationParams,
   LocalConnectionStatus,
+  PendingMemoryProposal,
   WorkspaceView,
 } from '../types';
 import { MarkdownContent } from '../lib/markdown';
@@ -39,6 +40,11 @@ interface ChatViewProps {
   onSendMessage: (text: string) => void;
   onStopStreaming: () => void;
   onNavigate: (view: WorkspaceView) => void;
+  memoryCount: number;
+  pendingMemory: PendingMemoryProposal | null;
+  onConfirmPendingMemory: (proposal: PendingMemoryProposal) => void;
+  onDismissPendingMemory: () => void;
+  onProposeFromMessage: (message: ChatMessage) => void;
 }
 
 const STARTER_PROMPTS = [
@@ -67,12 +73,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onSendMessage,
   onStopStreaming,
   onNavigate,
+  memoryCount,
+  pendingMemory,
+  onConfirmPendingMemory,
+  onDismissPendingMemory,
+  onProposeFromMessage,
 }) => {
   const [input, setInput] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [draftMemory, setDraftMemory] = useState<PendingMemoryProposal | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    setDraftMemory(pendingMemory);
+  }, [pendingMemory]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -182,18 +198,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowSettings((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              showSettings
-                ? 'border-[#00ADD8] text-[#007D9C] dark:text-[#56C8E8] bg-[#00ADD8]/10'
-                : 'border-slate-200 dark:border-[#30363D] text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22]'
-            }`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Parámetros</span>
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {params.useMemory && (
+              <button
+                type="button"
+                onClick={() => onNavigate('memory')}
+                className="hidden sm:inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-[#8B949E] hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+              >
+                <span>Memoria</span>
+                <span aria-hidden="true">·</span>
+                <span>{memoryCount}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowSettings((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                showSettings
+                  ? 'border-[#00ADD8] text-[#007D9C] dark:text-[#56C8E8] bg-[#00ADD8]/10'
+                  : 'border-slate-200 dark:border-[#30363D] text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Parámetros</span>
+            </button>
+          </div>
         </div>
 
         {/* Local connection notice strip */}
@@ -306,6 +335,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                 )}
                                 <span>{copiedId === msg.id ? 'Copiado' : 'Copiar'}</span>
                               </button>
+                              <span aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                onClick={() => onProposeFromMessage(msg)}
+                                className="hover:text-[#007D9C] dark:hover:text-[#56C8E8] transition-colors cursor-pointer"
+                              >
+                                Guardar en memoria
+                              </button>
                             </div>
                           )}
                         </>
@@ -317,6 +354,69 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Pending memory confirmation prompt */}
+        {draftMemory && (
+          <div className="px-4 sm:px-6 py-3 border-t border-slate-200 dark:border-[#30363D] bg-slate-50 dark:bg-[#161B22]">
+            <div className="max-w-3xl mx-auto space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                  ¿Guardar este error en memoria para no repetirlo?
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-[#8B949E]">
+                  {draftMemory.source === 'assistant'
+                    ? 'Sugerencia detectada'
+                    : draftMemory.source === 'tool_call'
+                      ? 'Solicitado por herramienta'
+                      : 'Guardado manual'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={draftMemory.error}
+                  onChange={(e) => setDraftMemory({ ...draftMemory, error: e.target.value })}
+                  placeholder="Error detectado"
+                  className="rounded-md border border-slate-300 dark:border-[#30363D] bg-white dark:bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:text-[#E6EDF3]"
+                />
+                <input
+                  type="text"
+                  value={draftMemory.context}
+                  onChange={(e) => setDraftMemory({ ...draftMemory, context: e.target.value })}
+                  placeholder="Contexto (opcional)"
+                  className="rounded-md border border-slate-300 dark:border-[#30363D] bg-white dark:bg-[#0D1117] px-2.5 py-1.5 text-xs text-slate-900 dark:text-[#E6EDF3]"
+                />
+              </div>
+
+              <textarea
+                rows={2}
+                value={draftMemory.solution}
+                onChange={(e) => setDraftMemory({ ...draftMemory, solution: e.target.value })}
+                placeholder="Solución o regla para evitarlo..."
+                className="w-full rounded-md border border-slate-300 dark:border-[#30363D] bg-white dark:bg-[#0D1117] px-2.5 py-1.5 text-xs text-slate-900 dark:text-[#E6EDF3]"
+              />
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onDismissPendingMemory}
+                  className="px-3 py-1.5 rounded-md border border-slate-300 dark:border-[#30363D] text-xs font-medium text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-200/50 dark:hover:bg-[#0D1117] cursor-pointer"
+                >
+                  Descartar
+                </button>
+                <button
+                  type="button"
+                  disabled={!draftMemory.error.trim() || !draftMemory.solution.trim()}
+                  onClick={() => onConfirmPendingMemory(draftMemory)}
+                  className="px-3 py-1.5 rounded-md bg-[#00ADD8] text-[#041820] text-xs font-semibold hover:bg-[#0099BF] disabled:opacity-40 cursor-pointer"
+                >
+                  Confirmar y guardar
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Input composer */}
         <div className="px-4 sm:px-6 pb-4 pt-2 border-t border-slate-200 dark:border-[#21262D] bg-white dark:bg-[#0D1117]">
@@ -523,6 +623,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 type="checkbox"
                 checked={params.stream}
                 onChange={(e) => onChangeParams({ ...params, stream: e.target.checked })}
+                className="accent-[#00ADD8] w-4 h-4"
+              />
+            </label>
+
+            <label className="flex items-center justify-between text-xs text-slate-700 dark:text-[#C9D1D9] cursor-pointer">
+              <span>Usar memoria de errores</span>
+              <input
+                type="checkbox"
+                checked={params.useMemory}
+                onChange={(e) => onChangeParams({ ...params, useMemory: e.target.checked })}
                 className="accent-[#00ADD8] w-4 h-4"
               />
             </label>

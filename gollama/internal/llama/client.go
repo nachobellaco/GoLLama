@@ -13,16 +13,42 @@ import (
 	"time"
 )
 
+// ToolFunction define una función invocable por el modelo (tool calling).
+type ToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+// Tool declara una herramienta disponible en llama-server.
+type Tool struct {
+	Type     string       `json:"type"`
+	Function ToolFunction `json:"function"`
+}
+
+// ToolCall representa una llamada de herramienta solicitada por el modelo.
+type ToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
 // Message representa un turno de conversación compatible con OpenAI/llama.cpp.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
 }
 
 // ChatRequest define el cuerpo enviado a /v1/chat/completions.
 type ChatRequest struct {
 	Model         string    `json:"model,omitempty"`
 	Messages      []Message `json:"messages"`
+	Tools         []Tool    `json:"tools,omitempty"`
 	Stream        bool      `json:"stream"`
 	Temperature   float64   `json:"temperature,omitempty"`
 	TopP          float64   `json:"top_p,omitempty"`
@@ -37,12 +63,28 @@ type StreamChunk struct {
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Type     string `json:"type"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
 	Timings *Timings `json:"timings,omitempty"`
+}
+
+// StreamResult devuelve texto, métricas y posibles llamadas a herramientas acumuladas.
+type StreamResult struct {
+	Text      string
+	Timings   *Timings
+	ToolCalls []ToolCall
 }
 
 // Timings expone las métricas de inferencia propias de llama.cpp.
@@ -59,6 +101,46 @@ type ModelInfo struct {
 	ID      string `json:"id"`
 	Object  string `json:"object"`
 	OwnedBy string `json:"owned_by"`
+}
+
+// MemoryTools declara las herramientas de memoria con confirmación antes de guardar.
+func MemoryTools() []Tool {
+	return []Tool{
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "guardar_error",
+				Description: "Propone guardar un error técnico y su solución para no repetirlo. Siempre requiere confirmación explícita del usuario.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"contexto": map[string]any{"type": "string", "description": "Contexto breve del comando o archivo"},
+						"error":    map[string]any{"type": "string", "description": "Mensaje de error concreto"},
+						"solucion": map[string]any{"type": "string", "description": "Solución verificada o regla para evitarlo"},
+						"etiquetas": map[string]any{
+							"type":  "array",
+							"items": map[string]any{"type": "string"},
+						},
+					},
+					"required": []string{"error", "solucion"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "buscar_errores",
+				Description: "Busca errores previos guardados en memoria antes de responder.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"consulta": map[string]any{"type": "string", "description": "Palabras clave del error o tema"},
+					},
+					"required": []string{"consulta"},
+				},
+			},
+		},
+	}
 }
 
 // Client se comunica por HTTP con una instancia local de llama-server.
@@ -127,18 +209,18 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	return payload.Data, nil
 }
 
-// ChatStream consume eventos SSE de llama-server y llama a onDelta por cada token.
-func (c *Client) ChatStream(ctx context.Context, payload ChatRequest, onDelta func(text string, chunk StreamChunk) error) (string, *Timings, error) {
+// ChatStream consume eventos SSE de llama-server y acumula tanto texto como tool_calls.
+func (c *Client) ChatStream(ctx context.Context, payload ChatRequest, onDelta func(text string, chunk StreamChunk) error) (StreamResult, error) {
 	payload.Stream = true
 
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return "", nil, err
+		return StreamResult{}, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/chat/completions", bytes.NewReader(raw))
 	if err != nil {
-		return "", nil, err
+		return StreamResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -146,13 +228,13 @@ func (c *Client) ChatStream(ctx context.Context, payload ChatRequest, onDelta fu
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", nil, err
+		return StreamResult{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", nil, fmt.Errorf("llama-server (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return StreamResult{}, fmt.Errorf("llama-server (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -160,6 +242,8 @@ func (c *Client) ChatStream(ctx context.Context, payload ChatRequest, onDelta fu
 
 	var full strings.Builder
 	var timings *Timings
+	toolMap := make(map[int]*ToolCall)
+	maxIdx := -1
 	start := time.Now()
 	tokens := 0
 
@@ -180,23 +264,58 @@ func (c *Client) ChatStream(ctx context.Context, payload ChatRequest, onDelta fu
 		if chunk.Timings != nil {
 			timings = chunk.Timings
 		}
-		if len(chunk.Choices) > 0 {
-			delta := chunk.Choices[0].Delta.Content
-			if delta != "" {
-				full.WriteString(delta)
-				tokens++
-				if err := onDelta(delta, chunk); err != nil {
-					if errors.Is(err, context.Canceled) {
-						return full.String(), timings, err
-					}
-					return full.String(), timings, err
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+
+		choice := chunk.Choices[0]
+		if choice.Delta.Content != "" {
+			full.WriteString(choice.Delta.Content)
+			tokens++
+			if err := onDelta(choice.Delta.Content, chunk); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return StreamResult{Text: full.String(), Timings: timings}, err
 				}
+				return StreamResult{Text: full.String(), Timings: timings}, err
+			}
+		}
+
+		for _, tc := range choice.Delta.ToolCalls {
+			if tc.Index > maxIdx {
+				maxIdx = tc.Index
+			}
+			entry, ok := toolMap[tc.Index]
+			if !ok {
+				entry = &ToolCall{Type: "function"}
+				toolMap[tc.Index] = entry
+			}
+			if tc.ID != "" {
+				entry.ID = tc.ID
+			}
+			if tc.Type != "" {
+				entry.Type = tc.Type
+			}
+			if tc.Function.Name != "" {
+				entry.Function.Name += tc.Function.Name
+			}
+			if tc.Function.Arguments != "" {
+				entry.Function.Arguments += tc.Function.Arguments
 			}
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
-		return full.String(), timings, err
+		return StreamResult{Text: full.String(), Timings: timings}, err
+	}
+
+	var calls []ToolCall
+	for i := 0; i <= maxIdx; i++ {
+		if tc, ok := toolMap[i]; ok {
+			if tc.ID == "" {
+				tc.ID = fmt.Sprintf("call-%d", i+1)
+			}
+			calls = append(calls, *tc)
+		}
 	}
 
 	if timings == nil && tokens > 0 {
@@ -207,7 +326,11 @@ func (c *Client) ChatStream(ctx context.Context, payload ChatRequest, onDelta fu
 			PredictedPerSecond: float64(tokens) / max(elapsed, 0.001),
 		}
 	}
-	return full.String(), timings, nil
+	return StreamResult{
+		Text:      full.String(),
+		Timings:   timings,
+		ToolCalls: calls,
+	}, nil
 }
 
 func (c *Client) applyAuth(req *http.Request) {

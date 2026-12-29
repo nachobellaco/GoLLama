@@ -1,10 +1,31 @@
-export type WorkspaceView = 'chat' | 'code' | 'commands' | 'inspector';
+export type WorkspaceView = 'chat' | 'memory' | 'code' | 'commands' | 'inspector';
 
 export type ChatBackendMode = 'gemini' | 'local';
 
 export type GoProjectMode = 'both' | 'web' | 'cli';
 
 export type LocalConnectionStatus = 'idle' | 'checking' | 'connected' | 'error';
+
+export interface MemoryEntry {
+  id: string;
+  context: string;
+  error: string;
+  solution: string;
+  tags: string[];
+  hits: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PendingMemoryProposal {
+  id: string;
+  messageId?: string;
+  context: string;
+  error: string;
+  solution: string;
+  tags: string[];
+  source: 'assistant' | 'tool_call' | 'manual';
+}
 
 export interface GenerationParams {
   temperature: number;
@@ -13,6 +34,7 @@ export interface GenerationParams {
   repeatPenalty: number;
   stream: boolean;
   systemPrompt: string;
+  useMemory: boolean;
 }
 
 export interface ChatMetrics {

@@ -16,6 +16,7 @@ import (
 	"github.com/usuario/gollama/internal/cli"
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
+	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/server"
 	"github.com/usuario/gollama/internal/store"
 )
@@ -45,6 +46,10 @@ func main() {
 	}
 	cancel()
 
+	mem, err := memory.New(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("no se pudo inicializar la memoria de errores: %v", err)
+	}
 	st, err := store.New(cfg.DataDir)
 	if err != nil {
 		log.Fatalf("no se pudo inicializar el almacenamiento: %v", err)
@@ -55,7 +60,7 @@ func main() {
 	}
 	httpSrv := &http.Server{
 		Addr:              cfg.ServerAddr,
-		Handler:           server.New(cfg, client, st, webFS),
+		Handler:           server.New(cfg, client, st, mem, webFS),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -69,7 +74,7 @@ func main() {
 	}
 
 	if cfg.Mode == "cli" || cfg.Mode == "both" {
-		if err := cli.Run(ctx, cfg, client); err != nil {
+		if err := cli.Run(ctx, cfg, client, mem); err != nil {
 			log.Fatalf("error en CLI: %v", err)
 		}
 		stop()

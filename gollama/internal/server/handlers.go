@@ -12,22 +12,25 @@ import (
 
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
+	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/store"
 )
 
 type Server struct {
-	cfg   config.Config
-	llama *llama.Client
-	store *store.Store
-	webFS fs.FS
+	cfg    config.Config
+	llama  *llama.Client
+	store  *store.Store
+	memory *memory.Store
+	webFS  fs.FS
 }
 
-func New(cfg config.Config, client *llama.Client, st *store.Store, webFS fs.FS) http.Handler {
+func New(cfg config.Config, client *llama.Client, st *store.Store, mem *memory.Store, webFS fs.FS) http.Handler {
 	s := &Server{
-		cfg:   cfg,
-		llama: client,
-		store: st,
-		webFS: webFS,
+		cfg:    cfg,
+		llama:  client,
+		store:  st,
+		memory: mem,
+		webFS:  webFS,
 	}
 
 	mux := http.NewServeMux()
@@ -35,6 +38,9 @@ func New(cfg config.Config, client *llama.Client, st *store.Store, webFS fs.FS) 
 	mux.HandleFunc("GET /api/models", s.handleModels)
 	mux.HandleFunc("GET /api/conversations", s.handleListConversations)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleDeleteConversation)
+	mux.HandleFunc("GET /api/memory", s.handleListMemory)
+	mux.HandleFunc("POST /api/memory", s.handleSaveMemory)
+	mux.HandleFunc("DELETE /api/memory/{id}", s.handleDeleteMemory)
 	mux.HandleFunc("POST /api/chat", s.handleChat)
 
 	if webFS != nil {
@@ -59,6 +65,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"status":      status,
 		"llama_url":   s.cfg.LlamaURL,
 		"llama_error": errText,
+		"memory_len":  len(s.memory.List()),
 	})
 }
 
@@ -82,6 +89,43 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 	id := r.PathValue("id")
 	if !s.store.Delete(id) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversación no encontrada"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleListMemory(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"entries": s.memory.List()})
+}
+
+func (s *Server) handleSaveMemory(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Context   string   `json:"contexto"`
+		Error     string   `json:"error"`
+		Solution  string   `json:"solucion"`
+		Tags      []string `json:"etiquetas"`
+		Confirmed bool     `json:"confirmed"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON inválido"})
+		return
+	}
+	if !in.Confirmed {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "se requiere confirmación explícita del usuario (confirmed: true)"})
+		return
+	}
+	saved, err := s.memory.Save(in.Context, in.Error, in.Solution, in.Tags)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.memory.Delete(id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "regla no encontrada"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
@@ -117,6 +161,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if sys == "" {
 		sys = s.cfg.SystemText
 	}
+	sys += s.memory.FormatSystemBlock(in.Message, 5)
 
 	msgs := make([]llama.Message, 0, len(conv.Messages)+1)
 	msgs = append(msgs, llama.Message{Role: "system", Content: sys})
@@ -137,6 +182,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	req := llama.ChatRequest{
 		Model:         in.Model,
 		Messages:      msgs,
+		Tools:         llama.MemoryTools(),
 		Stream:        true,
 		Temperature:   in.Temperature,
 		TopP:          in.TopP,
@@ -144,7 +190,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		RepeatPenalty: in.RepeatPenalty,
 	}
 
-	reply, timings, err := s.llama.ChatStream(r.Context(), req, func(delta string, _ llama.StreamChunk) error {
+	res, err := s.llama.ChatStream(r.Context(), req, func(delta string, _ llama.StreamChunk) error {
 		writeSSE(w, map[string]any{"delta": delta})
 		flusher.Flush()
 		return nil
@@ -155,8 +201,22 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.store.Append(conv.ID, llama.Message{Role: "assistant", Content: reply})
-	writeSSE(w, map[string]any{"done": true, "timings": timings})
+	// Nunca guardamos errores automáticamente: si el modelo pide guardar_error,
+	// emitimos pending_memory para que el usuario lo confirme en la interfaz.
+	for _, tc := range res.ToolCalls {
+		if tc.Function.Name == "guardar_error" {
+			var proposal map[string]any
+			if err := json.Unmarshal([]byte(tc.Function.Arguments), &proposal); err == nil {
+				writeSSE(w, map[string]any{"pending_memory": proposal})
+				flusher.Flush()
+			}
+		}
+	}
+
+	if res.Text != "" {
+		_ = s.store.Append(conv.ID, llama.Message{Role: "assistant", Content: res.Text})
+	}
+	writeSSE(w, map[string]any{"done": true, "timings": res.Timings})
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	flusher.Flush()
 }

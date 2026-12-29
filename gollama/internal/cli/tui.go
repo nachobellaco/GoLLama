@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -10,18 +11,28 @@ import (
 
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
+	"github.com/usuario/gollama/internal/memory"
 )
 
-// Run inicia una sesión de chat interactiva en terminal conectada a llama-server.
-func Run(ctx context.Context, cfg config.Config, client *llama.Client) error {
+type saveErrorArgs struct {
+	Context  string   `json:"contexto"`
+	Error    string   `json:"error"`
+	Solution string   `json:"solucion"`
+	Tags     []string `json:"etiquetas"`
+}
+
+type searchErrorArgs struct {
+	Query string `json:"consulta"`
+}
+
+// Run inicia una sesión de chat interactiva con memoria de errores y confirmación antes de guardar.
+func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memory.Store) error {
 	reader := bufio.NewReader(os.Stdin)
-	messages := []llama.Message{
-		{Role: "system", Content: cfg.SystemText},
-	}
+	history := []llama.Message{}
 
 	fmt.Printf("GoLlama CLI conectado a %s\n", cfg.LlamaURL)
-	fmt.Println("Comandos: /reset, /models, /salir")
-	fmt.Println(strings.Repeat("-", 48))
+	fmt.Println("Comandos: /memoria, /guardar, /olvidar <id>, /models, /reset, /salir")
+	fmt.Println(strings.Repeat("-", 60))
 
 	for {
 		fmt.Print("\nTú > ")
@@ -34,15 +45,17 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client) error {
 			continue
 		}
 
-		switch prompt {
-		case "/salir", "/exit", "/quit":
+		switch {
+		case prompt == "/salir" || prompt == "/exit" || prompt == "/quit":
 			fmt.Println("Sesión cerrada.")
 			return nil
-		case "/reset":
-			messages = messages[:1]
-			fmt.Println("Historial reiniciado.")
+
+		case prompt == "/reset":
+			history = nil
+			fmt.Println("Historial reiniciado (la memoria de errores sigue guardada).")
 			continue
-		case "/models":
+
+		case prompt == "/models":
 			models, err := client.ListModels(ctx)
 			if err != nil {
 				fmt.Printf("Error: %v\n", err)
@@ -52,37 +65,174 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client) error {
 				fmt.Printf("- %s\n", m.ID)
 			}
 			continue
-		}
 
-		messages = append(messages, llama.Message{Role: "user", Content: prompt})
-		fmt.Print("IA > ")
-		start := time.Now()
+		case prompt == "/memoria":
+			entries := mem.List()
+			if len(entries) == 0 {
+				fmt.Println("Memoria vacía.")
+				continue
+			}
+			for _, e := range entries {
+				fmt.Printf("[%s] %s -> %s (veces: %d)\n", e.ID, e.Error, e.Solution, e.Hits)
+			}
+			continue
 
-		reply, timings, err := client.ChatStream(ctx, llama.ChatRequest{
-			Messages:    messages,
-			Stream:      true,
-			Temperature: 0.7,
-			TopP:        0.9,
-			MaxTokens:   1024,
-		}, func(delta string, _ llama.StreamChunk) error {
-			fmt.Print(delta)
-			return nil
-		})
-		fmt.Println()
+		case strings.HasPrefix(prompt, "/olvidar "):
+			id := strings.TrimSpace(strings.TrimPrefix(prompt, "/olvidar "))
+			if mem.Delete(id) {
+				fmt.Printf("Regla %s eliminada.\n", id)
+			} else {
+				fmt.Printf("No se encontró la regla %s.\n", id)
+			}
+			continue
 
-		if err != nil {
-			fmt.Printf("Error de inferencia: %v\n", err)
-			messages = messages[:len(messages)-1]
+		case prompt == "/guardar":
+			manualSave(reader, mem)
 			continue
 		}
 
-		messages = append(messages, llama.Message{Role: "assistant", Content: reply})
-		if timings != nil && timings.PredictedPerSecond > 0 {
-			fmt.Printf("[%d tokens · %.1f tok/s · %s]\n",
-				timings.PredictedN,
-				timings.PredictedPerSecond,
-				time.Since(start).Round(time.Millisecond),
-			)
+		history = append(history, llama.Message{Role: "user", Content: prompt})
+
+		sysText := cfg.SystemText + mem.FormatSystemBlock(prompt, 5)
+		reqMsgs := make([]llama.Message, 0, len(history)+1)
+		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
+		reqMsgs = append(reqMsgs, history...)
+
+		start := time.Now()
+		tools := llama.MemoryTools()
+
+		for round := 0; round < 3; round++ {
+			fmt.Print("IA > ")
+			res, err := client.ChatStream(ctx, llama.ChatRequest{
+				Messages:    reqMsgs,
+				Tools:       tools,
+				Stream:      true,
+				Temperature: 0.7,
+				TopP:        0.9,
+				MaxTokens:   1024,
+			}, func(delta string, _ llama.StreamChunk) error {
+				fmt.Print(delta)
+				return nil
+			})
+			fmt.Println()
+
+			if err != nil {
+				fmt.Printf("Error de inferencia: %v\n", err)
+				history = history[:len(history)-1]
+				break
+			}
+
+			if len(res.ToolCalls) == 0 {
+				history = append(history, llama.Message{Role: "assistant", Content: res.Text})
+				if res.Timings != nil && res.Timings.PredictedPerSecond > 0 {
+					fmt.Printf("[%d tokens · %.1f tok/s · %s]\n",
+						res.Timings.PredictedN,
+						res.Timings.PredictedPerSecond,
+						time.Since(start).Round(time.Millisecond),
+					)
+				}
+				break
+			}
+
+			reqMsgs = append(reqMsgs, llama.Message{Role: "assistant", Content: res.Text, ToolCalls: res.ToolCalls})
+
+			for _, tc := range res.ToolCalls {
+				var toolOutput string
+				switch tc.Function.Name {
+				case "buscar_errores":
+					var args searchErrorArgs
+					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+					found := mem.Search(args.Query, 5)
+					raw, _ := json.Marshal(found)
+					toolOutput = string(raw)
+
+				case "guardar_error":
+					var args saveErrorArgs
+					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+						toolOutput = "Argumentos inválidos para guardar_error."
+						break
+					}
+					if confirmSave(reader, args) {
+						saved, err := mem.Save(args.Context, args.Error, args.Solution, args.Tags)
+						if err != nil {
+							toolOutput = fmt.Sprintf("No se pudo guardar: %v", err)
+						} else {
+							fmt.Printf("Guardado en memoria (%s).\n", saved.ID)
+							toolOutput = fmt.Sprintf("Guardado confirmado por el usuario con ID %s.", saved.ID)
+						}
+					} else {
+						fmt.Println("Guardado cancelado.")
+						toolOutput = "El usuario canceló el guardado en memoria."
+					}
+
+				default:
+					toolOutput = "Herramienta no soportada."
+				}
+
+				reqMsgs = append(reqMsgs, llama.Message{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Content:    toolOutput,
+				})
+			}
 		}
 	}
+}
+
+func confirmSave(reader *bufio.Reader, args saveErrorArgs) bool {
+	fmt.Println("\n--- Confirmar guardado en memoria ---")
+	if args.Context != "" {
+		fmt.Printf("Contexto: %s\n", args.Context)
+	}
+	fmt.Printf("Error:    %s\n", args.Error)
+	fmt.Printf("Solución: %s\n", args.Solution)
+	if len(args.Tags) > 0 {
+		fmt.Printf("Tags:     %s\n", strings.Join(args.Tags, ", "))
+	}
+	fmt.Print("¿Guardar este error en data/errors_memory.json? [s/N]: ")
+	ans, err := reader.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	ans = strings.ToLower(strings.TrimSpace(ans))
+	return ans == "s" || ans == "si" || ans == "sí" || ans == "y" || ans == "yes"
+}
+
+func manualSave(reader *bufio.Reader, mem *memory.Store) {
+	fmt.Print("Contexto (opcional): ")
+	ctxLine, _ := reader.ReadString('\n')
+	fmt.Print("Error: ")
+	errLine, _ := reader.ReadString('\n')
+	fmt.Print("Solución: ")
+	solLine, _ := reader.ReadString('\n')
+	fmt.Print("Etiquetas (separadas por coma): ")
+	tagLine, _ := reader.ReadString('\n')
+
+	var tags []string
+	for _, t := range strings.Split(tagLine, ",") {
+		if v := strings.TrimSpace(t); v != "" {
+			tags = append(tags, v)
+		}
+	}
+
+	args := saveErrorArgs{
+		Context:  strings.TrimSpace(ctxLine),
+		Error:    strings.TrimSpace(errLine),
+		Solution: strings.TrimSpace(solLine),
+		Tags:     tags,
+	}
+	if args.Error == "" || args.Solution == "" {
+		fmt.Println("Cancelado: error y solución son obligatorios.")
+		return
+	}
+	if !confirmSave(reader, args) {
+		fmt.Println("Guardado cancelado.")
+		return
+	}
+	saved, err := mem.Save(args.Context, args.Error, args.Solution, args.Tags)
+	if err != nil {
+		fmt.Printf("Error al guardar: %v\n", err)
+		return
+	}
+	fmt.Printf("Guardado en memoria (%s).\n", saved.ID)
 }

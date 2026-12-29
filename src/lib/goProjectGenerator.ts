@@ -1,4 +1,10 @@
 import { GeneratedFile, GoProjectConfig } from '../types';
+import memoryGoRaw from '../../gollama/internal/memory/memory.go?raw';
+import clientGoRaw from '../../gollama/internal/llama/client.go?raw';
+import tuiGoRaw from '../../gollama/internal/cli/tui.go?raw';
+import handlersGoRaw from '../../gollama/internal/server/handlers.go?raw';
+import mainGoRaw from '../../gollama/main.go?raw';
+import webHtmlRaw from '../../gollama/web/index.html?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
   moduleName: 'github.com/usuario/gollama',
@@ -1115,8 +1121,8 @@ export function generateGoProject(
     {
       path: 'main.go',
       language: 'go',
-      description: 'Punto de entrada con flags CLI, servidor HTTP embebido y apagado limpio.',
-      content: generateMainGo(config),
+      description: 'Punto de entrada con flags CLI, memoria de errores, servidor HTTP embebido y apagado limpio.',
+      content: mainGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
     {
       path: 'internal/config/config.go',
@@ -1127,44 +1133,42 @@ export function generateGoProject(
     {
       path: 'internal/llama/client.go',
       language: 'go',
-      description: 'Cliente HTTP + SSE para /health, /v1/models y /v1/chat/completions de llama.cpp.',
-      content: generateLlamaClientGo(config),
+      description: 'Cliente HTTP + SSE para llama.cpp con soporte de tool calling (guardar_error y buscar_errores).',
+      content: clientGoRaw,
     },
-  ];
-
-  if (config.mode === 'web' || config.mode === 'both') {
-    baseFiles.push(
-      {
-        path: 'internal/store/history.go',
-        language: 'go',
-        description: config.enablePersistence
-          ? 'Almacén concurrente de conversaciones con persistencia atómica en JSON.'
-          : 'Almacén concurrente de conversaciones en memoria.',
-        content: generateStoreGo(config),
-      },
-      {
-        path: 'internal/server/handlers.go',
-        language: 'go',
-        description: 'Rutas REST + SSE, CORS opcional y registro de peticiones.',
-        content: generateServerHandlersGo(config),
-      },
-      {
-        path: 'web/index.html',
-        language: 'html',
-        description: 'Interfaz web mínima embebida en el binario Go mediante go:embed.',
-        content: generateEmbeddedWebHtml(),
-      }
-    );
-  }
-
-  if (config.mode === 'cli' || config.mode === 'both') {
-    baseFiles.push({
+    {
+      path: 'internal/memory/memory.go',
+      language: 'go',
+      description: 'Memoria local de errores (data/errors_memory.json) con búsqueda e inyección en el prompt.',
+      content: memoryGoRaw,
+    },
+    {
+      path: 'internal/store/history.go',
+      language: 'go',
+      description: config.enablePersistence
+        ? 'Almacén concurrente de conversaciones con persistencia atómica en JSON.'
+        : 'Almacén concurrente de conversaciones en memoria.',
+      content: generateStoreGo(config),
+    },
+    {
+      path: 'internal/server/handlers.go',
+      language: 'go',
+      description: 'Rutas REST + SSE, memoria con confirmación obligatoria (confirmed: true) y CORS.',
+      content: handlersGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+    {
+      path: 'web/index.html',
+      language: 'html',
+      description: 'Interfaz web mínima embebida con tarjeta de confirmación de memoria.',
+      content: webHtmlRaw,
+    },
+    {
       path: 'internal/cli/tui.go',
       language: 'go',
-      description: 'Cliente interactivo de chat en terminal con streaming y métricas.',
-      content: generateCliTuiGo(config),
-    });
-  }
+      description: 'Cliente interactivo de consola con /memoria, /guardar, /olvidar y confirmación [s/N].',
+      content: tuiGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+  ];
 
   baseFiles.push(
     {

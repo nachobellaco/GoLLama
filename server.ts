@@ -319,6 +319,100 @@ async function startServer() {
     }
   });
 
+  app.post('/api/memory/suggest', async (req: Request, res: Response) => {
+    const body = req.body as {
+      userMessage?: string;
+      assistantMessage?: string;
+      existingErrors?: string[];
+    };
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.json({ shouldSave: false });
+      return;
+    }
+
+    const userMessage = typeof body.userMessage === 'string' ? body.userMessage.trim() : '';
+    const assistantMessage = typeof body.assistantMessage === 'string' ? body.assistantMessage.trim() : '';
+    if (!userMessage || !assistantMessage) {
+      res.json({ shouldSave: false });
+      return;
+    }
+
+    const existing = Array.isArray(body.existingErrors)
+      ? body.existingErrors.slice(0, 20).map((e) => `- ${String(e).slice(0, 140)}`).join('\n')
+      : '';
+
+    const prompt = [
+      'Analiza este intercambio de chat técnico y decide si contiene un ERROR concreto con su SOLUCIÓN que valga la pena guardar en memoria para no repetirlo en el futuro.',
+      'Solo marca shouldSave=true si hay un error/fallo real (de compilación, ejecución, red, configuración, comando o lógica) y una solución clara.',
+      'No propongas duplicados si ya existen en la memoria actual.',
+      existing ? `\nErrores ya guardados:\n${existing}` : '',
+      `\nMensaje del usuario:\n${userMessage.slice(0, 1500)}`,
+      `\nRespuesta del asistente:\n${assistantMessage.slice(0, 2500)}`,
+    ].join('\n');
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        system_instruction:
+          'Eres un extractor estricto de lecciones de errores técnicos en español. Nunca inventes errores en preguntas generales. Devuelve solo el JSON pedido.',
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              shouldSave: { type: 'boolean' },
+              context: { type: 'string' },
+              error: { type: 'string' },
+              solution: { type: 'string' },
+              tags: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+            },
+            required: ['shouldSave', 'context', 'error', 'solution', 'tags'],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        res.json({ shouldSave: false });
+        return;
+      }
+      const parsed = JSON.parse(raw) as {
+        shouldSave: boolean;
+        context: string;
+        error: string;
+        solution: string;
+        tags: string[];
+      };
+
+      if (!parsed.shouldSave || !parsed.error.trim() || !parsed.solution.trim()) {
+        res.json({ shouldSave: false });
+        return;
+      }
+
+      res.json({
+        shouldSave: true,
+        entry: {
+          context: parsed.context.trim(),
+          error: parsed.error.trim(),
+          solution: parsed.solution.trim(),
+          tags: Array.isArray(parsed.tags)
+            ? parsed.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 5)
+            : [],
+        },
+      });
+    } catch {
+      res.json({ shouldSave: false });
+    }
+  });
+
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));

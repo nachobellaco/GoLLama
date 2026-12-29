@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BookMarked,
   Code2,
   Download,
   Menu,
@@ -20,12 +21,16 @@ import {
   GenerationParams,
   GoProjectConfig,
   LocalConnectionStatus,
+  MemoryEntry,
+  PendingMemoryProposal,
   WorkspaceView,
 } from './types';
 import { DEFAULT_GO_CONFIG, generateGoProject } from './lib/goProjectGenerator';
 import { downloadProjectZip } from './lib/downloadZip';
 import { probeLocalLlama, streamChatCompletion } from './lib/chatClient';
+import { formatMemoriesForSystemPrompt } from './lib/memoryUtils';
 import { ChatView } from './components/ChatView';
+import { MemoryView } from './components/MemoryView';
 import { CodeExplorerView } from './components/CodeExplorerView';
 import { CommandsView } from './components/CommandsView';
 import { InspectorView } from './components/InspectorView';
@@ -36,6 +41,7 @@ const STORAGE_KEYS = {
   customFiles: 'gollama_custom_files_v1',
   params: 'gollama_params_v1',
   theme: 'gollama_theme_v1',
+  memories: 'gollama_memories_v1',
 };
 
 const DEFAULT_PARAMS: GenerationParams = {
@@ -44,6 +50,7 @@ const DEFAULT_PARAMS: GenerationParams = {
   maxTokens: 1024,
   repeatPenalty: 1.1,
   stream: true,
+  useMemory: true,
   systemPrompt:
     'Eres un asistente técnico experto en Go, llama.cpp y despliegue de modelos GGUF locales. Responde en español de forma clara y directa.',
 };
@@ -71,6 +78,7 @@ function loadFromStorage<T>(key: string, fallback: T): T {
 
 const VIEW_META: Record<WorkspaceView, { label: string; breadcrumb: string }> = {
   chat: { label: 'Chat', breadcrumb: 'Chat' },
+  memory: { label: 'Memoria', breadcrumb: 'Memoria de errores' },
   code: { label: 'Código Go', breadcrumb: 'Código Go' },
   commands: { label: 'Comandos', breadcrumb: 'Comandos de arranque' },
   inspector: { label: 'Inspector API', breadcrumb: 'Inspector SSE' },
@@ -112,6 +120,10 @@ export default function App() {
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [exchanges, setExchanges] = useState<CapturedWireExchange[]>([]);
+  const [memories, setMemories] = useState<MemoryEntry[]>(() =>
+    loadFromStorage<MemoryEntry[]>(STORAGE_KEYS.memories, [])
+  );
+  const [pendingMemory, setPendingMemory] = useState<PendingMemoryProposal | null>(null);
   const [zipNotice, setZipNotice] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -158,6 +170,14 @@ export default function App() {
       // Ignore
     }
   }, [params]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.memories, JSON.stringify(memories));
+    } catch {
+      // Ignore
+    }
+  }, [memories]);
 
   const generatedFiles = useMemo(
     () => generateGoProject(goConfig, customFiles),
@@ -246,13 +266,21 @@ export default function App() {
     setIsStreaming(true);
 
     try {
+      const memorySuffix =
+        params.useMemory && memories.length > 0
+          ? formatMemoriesForSystemPrompt(memories, text)
+          : '';
+      const effectiveParams: GenerationParams = memorySuffix
+        ? { ...params, systemPrompt: `${params.systemPrompt}${memorySuffix}` }
+        : params;
+
       const result = await streamChatCompletion({
         backend,
         llamaUrl: goConfig.llamaUrl,
         localModel,
         geminiModel,
         messages: priorMessages,
-        params,
+        params: effectiveParams,
         signal: controller.signal,
         callbacks: {
           onDelta: (delta) => {
@@ -300,6 +328,37 @@ export default function App() {
               }
         )
       );
+
+      // Ask backend whether this turn contains a reusable error+solution.
+      // Never auto-save: only open a confirmation card for the user.
+      if (params.useMemory && result.fullText.trim().length > 20) {
+        fetch('/api/memory/suggest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userMessage: text,
+            assistantMessage: result.fullText,
+            existingErrors: memories.map((m) => m.error),
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { shouldSave?: boolean; entry?: { context: string; error: string; solution: string; tags: string[] } } | null) => {
+            if (data?.shouldSave && data.entry) {
+              setPendingMemory({
+                id: `prop-${Date.now()}`,
+                messageId: assistantMsgId,
+                context: data.entry.context,
+                error: data.entry.error,
+                solution: data.entry.solution,
+                tags: data.entry.tags,
+                source: 'assistant',
+              });
+            }
+          })
+          .catch(() => {
+            // Silent optional suggestion
+          });
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
@@ -354,8 +413,79 @@ export default function App() {
     });
   };
 
+  const handleAddMemory = (entry: { context: string; error: string; solution: string; tags: string[] }) => {
+    const now = Date.now();
+    setMemories((prev) => {
+      const existingIdx = prev.findIndex(
+        (m) => m.error.toLowerCase() === entry.error.toLowerCase()
+      );
+      if (existingIdx >= 0) {
+        const updated = [...prev];
+        updated[existingIdx] = {
+          ...updated[existingIdx],
+          context: entry.context || updated[existingIdx].context,
+          solution: entry.solution,
+          tags: entry.tags.length > 0 ? entry.tags : updated[existingIdx].tags,
+          hits: updated[existingIdx].hits + 1,
+          updatedAt: now,
+        };
+        return updated;
+      }
+      const next: MemoryEntry = {
+        id: `err-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        context: entry.context,
+        error: entry.error,
+        solution: entry.solution,
+        tags: entry.tags,
+        hits: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      return [next, ...prev];
+    });
+  };
+
+  const handleConfirmPendingMemory = (proposal: PendingMemoryProposal) => {
+    handleAddMemory({
+      context: proposal.context.trim(),
+      error: proposal.error.trim(),
+      solution: proposal.solution.trim(),
+      tags: proposal.tags,
+    });
+    setPendingMemory(null);
+  };
+
+  const handleProposeFromMessage = (msg: ChatMessage) => {
+    const idx = activeConversation.messages.findIndex((m) => m.id === msg.id);
+    const prevUser = idx > 0 ? activeConversation.messages[idx - 1] : null;
+    setPendingMemory({
+      id: `manual-${Date.now()}`,
+      messageId: msg.id,
+      context: prevUser?.role === 'user' ? prevUser.content.slice(0, 80) : '',
+      error: prevUser?.role === 'user' ? prevUser.content.slice(0, 120) : '',
+      solution: msg.content.slice(0, 400),
+      tags: ['go', 'llama.cpp'],
+      source: 'manual',
+    });
+  };
+
+  const handleDeleteMemory = (id: string) => {
+    setMemories((prev) => prev.filter((m) => m.id !== id));
+  };
+
+  const handleImportMemories = (imported: MemoryEntry[]) => {
+    setMemories((prev) => {
+      const byError = new Map(prev.map((m) => [m.error.toLowerCase(), m]));
+      for (const item of imported) {
+        byError.set(item.error.toLowerCase(), item);
+      }
+      return Array.from(byError.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    });
+  };
+
   const navItems: Array<{ id: WorkspaceView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'chat', label: 'Chat', icon: MessageSquare },
+    { id: 'memory', label: 'Memoria', icon: BookMarked },
     { id: 'code', label: 'Código Go', icon: Code2 },
     { id: 'commands', label: 'Comandos', icon: Terminal },
     { id: 'inspector', label: 'Inspector API', icon: Activity },
@@ -562,6 +692,22 @@ export default function App() {
               onSendMessage={handleSendMessage}
               onStopStreaming={handleStopStreaming}
               onNavigate={setView}
+              memoryCount={memories.length}
+              pendingMemory={pendingMemory}
+              onConfirmPendingMemory={handleConfirmPendingMemory}
+              onDismissPendingMemory={() => setPendingMemory(null)}
+              onProposeFromMessage={handleProposeFromMessage}
+            />
+          )}
+
+          {view === 'memory' && (
+            <MemoryView
+              entries={memories}
+              useMemory={params.useMemory}
+              onToggleUseMemory={(next) => setParams((prev) => ({ ...prev, useMemory: next }))}
+              onAddEntry={handleAddMemory}
+              onDeleteEntry={handleDeleteMemory}
+              onImportEntries={handleImportMemories}
             />
           )}
 
