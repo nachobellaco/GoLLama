@@ -31,7 +31,7 @@ export function searchMemories(entries: MemoryEntry[], query: string, limit = 5)
     .sort((a, b) => b.score - a.score || b.entry.hits - a.entry.hits);
 
   if (scored.length === 0) {
-    return [...entries].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, Math.min(3, limit));
+    return [];
   }
   return scored.slice(0, limit).map((item) => item.entry);
 }
@@ -45,7 +45,7 @@ export function formatMemoriesForSystemPrompt(entries: MemoryEntry[], query: str
 
   let out = '';
   if (notes.length > 0) {
-    out += `\n\nHechos confirmados del usuario (respóndelos SIEMPRE exactamente así, sin inventar datos distintos):\n${notes
+    out += `\n\nHechos confirmados del usuario (si la pregunta los pide, respóndelos exactamente así sin inventar otros; no los menciones si no vienen al caso):\n${notes
       .map((e, idx) => `${idx + 1}. ${e.solution}`)
       .join('\n')}`;
   }

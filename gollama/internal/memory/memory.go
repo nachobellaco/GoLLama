@@ -160,19 +160,8 @@ func (s *Store) Search(query string, limit int) []Entry {
 	})
 
 	if len(matches) == 0 {
-		// Si no hay coincidencia exacta, devolvemos hasta 3 recuerdos recientes.
-		all := make([]Entry, len(s.items))
-		copy(all, s.items)
-		sort.Slice(all, func(i, j int) bool {
-			return all[i].UpdatedAt.After(all[j].UpdatedAt)
-		})
-		if len(all) > 3 {
-			all = all[:3]
-		}
-		if len(all) > limit {
-			all = all[:limit]
-		}
-		return all
+		// No inyectamos recuerdos sin relación (evita que diga "Pluto" al saludar con "hola").
+		return nil
 	}
 
 	if len(matches) > limit {
@@ -204,7 +193,7 @@ func (s *Store) FormatSystemBlock(query string, limit int) string {
 
 	var b strings.Builder
 	if len(notes) > 0 {
-		b.WriteString("\n\nHechos confirmados del usuario (respóndelos SIEMPRE exactamente así, sin inventar nombres ni datos distintos):\n")
+		b.WriteString("\n\nHechos confirmados del usuario (si la pregunta los pide, respóndelos exactamente así sin inventar otros; no los menciones si no vienen al caso):\n")
 		for i, e := range notes {
 			fmt.Fprintf(&b, "%d. %s\n", i+1, e.Solution)
 		}
