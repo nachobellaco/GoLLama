@@ -5,6 +5,11 @@ import tuiGoRaw from '../../gollama/internal/cli/tui.go?raw';
 import handlersGoRaw from '../../gollama/internal/server/handlers.go?raw';
 import mainGoRaw from '../../gollama/main.go?raw';
 import webHtmlRaw from '../../gollama/web/index.html?raw';
+import configGoRaw from '../../gollama/internal/config/config.go?raw';
+import dotenvGoRaw from '../../gollama/internal/config/dotenv.go?raw';
+import envRaw from '../../gollama/.env?raw';
+import envExampleRaw from '../../gollama/.env.example?raw';
+import readmeRaw from '../../gollama/README.md?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
   moduleName: 'github.com/usuario/gollama',
@@ -1125,10 +1130,31 @@ export function generateGoProject(
       content: mainGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
     {
+      path: '.env',
+      language: 'env',
+      description: 'Ajustes de llama-server y perfiles independientes (charla, programador, agente).',
+      content: envRaw
+        .replace('GOLLAMA_MODE=both', `GOLLAMA_MODE=${config.mode}`)
+        .replace('GOLLAMA_ADDR=:8081', `GOLLAMA_ADDR=:${config.serverPort}`)
+        .replace('LLAMA_URL=http://127.0.0.1:8080', `LLAMA_URL=${config.llamaUrl}`),
+    },
+    {
+      path: '.env.example',
+      language: 'env',
+      description: 'Plantilla de variables de entorno y perfiles para compartir en Git.',
+      content: envExampleRaw,
+    },
+    {
+      path: 'internal/config/dotenv.go',
+      language: 'go',
+      description: 'Cargador de archivos .env sin dependencias externas (con recarga en vivo).',
+      content: dotenvGoRaw,
+    },
+    {
       path: 'internal/config/config.go',
       language: 'go',
-      description: 'Carga de variables de entorno y valores por defecto.',
-      content: generateConfigGo(config),
+      description: 'Perfiles charla, programador y agente cargados desde .env.',
+      content: configGoRaw,
     },
     {
       path: 'internal/llama/client.go',
@@ -1139,7 +1165,7 @@ export function generateGoProject(
     {
       path: 'internal/memory/memory.go',
       language: 'go',
-      description: 'Memoria local de errores (data/errors_memory.json) con búsqueda e inyección en el prompt.',
+      description: 'Memoria local de errores y hechos (data/errors_memory.json) con búsqueda e inyección separada.',
       content: memoryGoRaw,
     },
     {
@@ -1153,19 +1179,19 @@ export function generateGoProject(
     {
       path: 'internal/server/handlers.go',
       language: 'go',
-      description: 'Rutas REST + SSE, memoria con confirmación obligatoria (confirmed: true) y CORS.',
+      description: 'Rutas REST + SSE, perfiles /api/profiles, memoria con confirmación obligatoria y CORS.',
       content: handlersGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
     {
       path: 'web/index.html',
       language: 'html',
-      description: 'Interfaz web mínima embebida con tarjeta de confirmación de memoria.',
+      description: 'Interfaz web mínima embebida con selector de perfil, recarga .env y tarjeta de confirmación.',
       content: webHtmlRaw,
     },
     {
       path: 'internal/cli/tui.go',
       language: 'go',
-      description: 'Cliente interactivo de consola con /memoria, /guardar, /olvidar y confirmación [s/N].',
+      description: 'Cliente interactivo de consola con /perfil, /recargar, /restablecer y memoria con [s/N].',
       content: tuiGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
   ];
@@ -1186,8 +1212,8 @@ export function generateGoProject(
     {
       path: 'README.md',
       language: 'markdown',
-      description: 'Guía rápida de instalación, arranque y variables de entorno.',
-      content: generateReadme(config),
+      description: 'Guía rápida de .env, perfiles, memoria y ejecución.',
+      content: readmeRaw,
     }
   );
 

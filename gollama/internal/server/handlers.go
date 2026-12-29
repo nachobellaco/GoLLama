@@ -17,14 +17,14 @@ import (
 )
 
 type Server struct {
-	cfg    config.Config
+	cfg    *config.Config
 	llama  *llama.Client
 	store  *store.Store
 	memory *memory.Store
 	webFS  fs.FS
 }
 
-func New(cfg config.Config, client *llama.Client, st *store.Store, mem *memory.Store, webFS fs.FS) http.Handler {
+func New(cfg *config.Config, client *llama.Client, st *store.Store, mem *memory.Store, webFS fs.FS) http.Handler {
 	s := &Server{
 		cfg:    cfg,
 		llama:  client,
@@ -36,6 +36,9 @@ func New(cfg config.Config, client *llama.Client, st *store.Store, mem *memory.S
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/models", s.handleModels)
+	mux.HandleFunc("GET /api/profiles", s.handleGetProfiles)
+	mux.HandleFunc("POST /api/profile/reload", s.handleReloadEnv)
+	mux.HandleFunc("POST /api/profile/reset", s.handleResetProfiles)
 	mux.HandleFunc("GET /api/conversations", s.handleListConversations)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleDeleteConversation)
 	mux.HandleFunc("GET /api/memory", s.handleListMemory)
@@ -61,11 +64,44 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		status = "degraded"
 		errText = llamaErr.Error()
 	}
+	active := s.cfg.ActiveProfile()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":      status,
 		"llama_url":   s.cfg.LlamaURL,
 		"llama_error": errText,
 		"memory_len":  len(s.memory.List()),
+		"profile":     active.Name,
+		"model":       active.Model,
+		"env_loaded":  s.cfg.EnvLoaded,
+	})
+}
+
+func (s *Server) handleGetProfiles(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active":     s.cfg.Profile,
+		"env_file":   s.cfg.EnvFile,
+		"env_loaded": s.cfg.EnvLoaded,
+		"profiles":   s.cfg.Profiles,
+	})
+}
+
+func (s *Server) handleReloadEnv(w http.ResponseWriter, _ *http.Request) {
+	if err := s.cfg.Reload(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active":     s.cfg.Profile,
+		"env_loaded": s.cfg.EnvLoaded,
+		"profiles":   s.cfg.Profiles,
+	})
+}
+
+func (s *Server) handleResetProfiles(w http.ResponseWriter, _ *http.Request) {
+	s.cfg.ResetToCharlaDefaults()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active":   s.cfg.Profile,
+		"profiles": s.cfg.Profiles,
 	})
 }
 
@@ -132,14 +168,15 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 }
 
 type chatPayload struct {
-	ConversationID string  `json:"conversation_id"`
-	Message        string  `json:"message"`
-	SystemPrompt   string  `json:"system_prompt"`
-	Model          string  `json:"model"`
-	Temperature    float64 `json:"temperature"`
-	TopP           float64 `json:"top_p"`
-	MaxTokens      int     `json:"max_tokens"`
-	RepeatPenalty  float64 `json:"repeat_penalty"`
+	ConversationID string   `json:"conversation_id"`
+	Profile        string   `json:"profile"`
+	Message        string   `json:"message"`
+	SystemPrompt   string   `json:"system_prompt"`
+	Model          string   `json:"model"`
+	Temperature    *float64 `json:"temperature"`
+	TopP           *float64 `json:"top_p"`
+	MaxTokens      *int     `json:"max_tokens"`
+	RepeatPenalty  *float64 `json:"repeat_penalty"`
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -154,18 +191,49 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if in.Profile != "" {
+		s.cfg.SetProfile(in.Profile)
+	}
+	active := s.cfg.ActiveProfile()
+
 	conv := s.store.GetOrCreate(in.ConversationID, in.Message)
 	_ = s.store.Append(conv.ID, llama.Message{Role: "user", Content: in.Message})
 
 	sys := strings.TrimSpace(in.SystemPrompt)
 	if sys == "" {
-		sys = s.cfg.SystemText
+		sys = active.SystemText
 	}
-	sys += s.memory.FormatSystemBlock(in.Message, 5)
+	sys += s.memory.FormatSystemBlock(in.Message, 8)
 
 	msgs := make([]llama.Message, 0, len(conv.Messages)+1)
 	msgs = append(msgs, llama.Message{Role: "system", Content: sys})
 	msgs = append(msgs, conv.Messages...)
+
+	model := strings.TrimSpace(in.Model)
+	if model == "" {
+		model = active.Model
+	}
+	temp := active.Temperature
+	if in.Temperature != nil {
+		temp = *in.Temperature
+	}
+	topP := active.TopP
+	if in.TopP != nil {
+		topP = *in.TopP
+	}
+	maxTokens := active.MaxTokens
+	if in.MaxTokens != nil && *in.MaxTokens > 0 {
+		maxTokens = *in.MaxTokens
+	}
+	repeatPenalty := active.RepeatPenalty
+	if in.RepeatPenalty != nil {
+		repeatPenalty = *in.RepeatPenalty
+	}
+
+	var tools []llama.Tool
+	if active.EnableTools {
+		tools = llama.MemoryTools()
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -176,18 +244,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	writeSSE(w, map[string]any{"conversation_id": conv.ID})
+	writeSSE(w, map[string]any{"conversation_id": conv.ID, "profile": active.Name})
 	flusher.Flush()
 
 	req := llama.ChatRequest{
-		Model:         in.Model,
+		Model:         model,
 		Messages:      msgs,
-		Tools:         llama.MemoryTools(),
+		Tools:         tools,
 		Stream:        true,
-		Temperature:   in.Temperature,
-		TopP:          in.TopP,
-		MaxTokens:     in.MaxTokens,
-		RepeatPenalty: in.RepeatPenalty,
+		Temperature:   temp,
+		TopP:          topP,
+		MaxTokens:     maxTokens,
+		RepeatPenalty: repeatPenalty,
 	}
 
 	res, err := s.llama.ChatStream(r.Context(), req, func(delta string, _ llama.StreamChunk) error {
@@ -201,8 +269,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Nunca guardamos errores automáticamente: si el modelo pide guardar_error,
-	// emitimos pending_memory para que el usuario lo confirme en la interfaz.
 	for _, tc := range res.ToolCalls {
 		if tc.Function.Name == "guardar_error" {
 			var proposal map[string]any

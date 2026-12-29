@@ -37,14 +37,27 @@ export function searchMemories(entries: MemoryEntry[], query: string, limit = 5)
 }
 
 export function formatMemoriesForSystemPrompt(entries: MemoryEntry[], query: string): string {
-  const relevant = searchMemories(entries, query, 5);
+  const relevant = searchMemories(entries, query, 8);
   if (relevant.length === 0) return '';
 
-  const lines = relevant.map(
-    (e, idx) =>
-      `${idx + 1}. Error: "${e.error}"${e.context ? ` (contexto: ${e.context})` : ''} -> Solución: ${e.solution}`
-  );
-  return `\n\nErrores previos confirmados que debes evitar repetir:\n${lines.join('\n')}`;
+  const notes = relevant.filter((e) => e.context === 'nota' || e.error === e.solution);
+  const errs = relevant.filter((e) => e.context !== 'nota' && e.error !== e.solution);
+
+  let out = '';
+  if (notes.length > 0) {
+    out += `\n\nHechos confirmados del usuario (respóndelos SIEMPRE exactamente así, sin inventar datos distintos):\n${notes
+      .map((e, idx) => `${idx + 1}. ${e.solution}`)
+      .join('\n')}`;
+  }
+  if (errs.length > 0) {
+    out += `\n\nErrores previos resueltos (evita repetir estos fallos):\n${errs
+      .map(
+        (e, idx) =>
+          `${idx + 1}. Error: "${e.error}"${e.context ? ` (contexto: ${e.context})` : ''} -> Solución: ${e.solution}`
+      )
+      .join('\n')}`;
+  }
+  return out;
 }
 
 export function exportMemoriesJson(entries: MemoryEntry[]): string {

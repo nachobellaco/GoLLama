@@ -2,9 +2,23 @@ export type WorkspaceView = 'chat' | 'memory' | 'code' | 'commands' | 'inspector
 
 export type ChatBackendMode = 'gemini' | 'local';
 
+export type ChatProfileId = 'charla' | 'programador' | 'agente';
+
 export type GoProjectMode = 'both' | 'web' | 'cli';
 
 export type LocalConnectionStatus = 'idle' | 'checking' | 'connected' | 'error';
+
+export interface ProfileSettings {
+  id: ChatProfileId;
+  label: string;
+  model: string;
+  temperature: number;
+  topP: number;
+  maxTokens: number;
+  repeatPenalty: number;
+  systemPrompt: string;
+  enableTools: boolean;
+}
 
 export interface MemoryEntry {
   id: string;
@@ -83,7 +97,7 @@ export interface GoProjectConfig {
 
 export interface GeneratedFile {
   path: string;
-  language: 'go' | 'mod' | 'html' | 'makefile' | 'dockerfile' | 'markdown' | 'json';
+  language: 'go' | 'mod' | 'html' | 'makefile' | 'dockerfile' | 'markdown' | 'json' | 'env';
   description: string;
   content: string;
   custom?: boolean;

@@ -17,12 +17,14 @@ import {
   CapturedWireExchange,
   ChatBackendMode,
   ChatMessage,
+  ChatProfileId,
   Conversation,
   GenerationParams,
   GoProjectConfig,
   LocalConnectionStatus,
   MemoryEntry,
   PendingMemoryProposal,
+  ProfileSettings,
   WorkspaceView,
 } from './types';
 import { DEFAULT_GO_CONFIG, generateGoProject } from './lib/goProjectGenerator';
@@ -42,17 +44,57 @@ const STORAGE_KEYS = {
   params: 'gollama_params_v1',
   theme: 'gollama_theme_v1',
   memories: 'gollama_memories_v1',
+  profiles: 'gollama_profiles_v1',
+  activeProfile: 'gollama_active_profile_v1',
+};
+
+const DEFAULT_PROFILES: Record<ChatProfileId, ProfileSettings> = {
+  charla: {
+    id: 'charla',
+    label: 'Charla',
+    model: '',
+    temperature: 0.55,
+    topP: 0.85,
+    maxTokens: 1024,
+    repeatPenalty: 1.1,
+    enableTools: true,
+    systemPrompt:
+      'Eres un asistente local amable, claro y directo. Responde siempre en español. Si hay hechos confirmados del usuario en memoria, úsalos exactamente sin inventar datos distintos.',
+  },
+  programador: {
+    id: 'programador',
+    label: 'Programador',
+    model: '',
+    temperature: 0.2,
+    topP: 0.9,
+    maxTokens: 2048,
+    repeatPenalty: 1.05,
+    enableTools: true,
+    systemPrompt:
+      'Eres un ingeniero de software senior experto en Go, llama.cpp y arquitectura limpia. Responde en español con código completo, idiomático, seguro y sin rodeos. Explica solo lo esencial y evita repetir errores guardados en memoria.',
+  },
+  agente: {
+    id: 'agente',
+    label: 'Agente',
+    model: '',
+    temperature: 0.15,
+    topP: 0.8,
+    maxTokens: 2048,
+    repeatPenalty: 1.1,
+    enableTools: true,
+    systemPrompt:
+      'Eres un agente técnico preciso y metódico. Responde en español en pasos breves y accionables. Verifica siempre la memoria antes de responder, propón guardar errores con solución usando guardar_error cuando corresponda (nunca sin confirmación del usuario) y jamás inventes hechos ni resultados.',
+  },
 };
 
 const DEFAULT_PARAMS: GenerationParams = {
-  temperature: 0.7,
-  topP: 0.9,
-  maxTokens: 1024,
-  repeatPenalty: 1.1,
+  temperature: DEFAULT_PROFILES.charla.temperature,
+  topP: DEFAULT_PROFILES.charla.topP,
+  maxTokens: DEFAULT_PROFILES.charla.maxTokens,
+  repeatPenalty: DEFAULT_PROFILES.charla.repeatPenalty,
   stream: true,
   useMemory: true,
-  systemPrompt:
-    'Eres un asistente técnico experto en Go, llama.cpp y despliegue de modelos GGUF locales. Responde en español de forma clara y directa.',
+  systemPrompt: DEFAULT_PROFILES.charla.systemPrompt,
 };
 
 function createEmptyConversation(): Conversation {
@@ -113,6 +155,18 @@ export default function App() {
   const [localModel, setLocalModel] = useState<string>('');
   const [localStatus, setLocalStatus] = useState<LocalConnectionStatus>('idle');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [profiles, setProfiles] = useState<Record<ChatProfileId, ProfileSettings>>(() => {
+    const saved = loadFromStorage<Partial<Record<ChatProfileId, ProfileSettings>>>(STORAGE_KEYS.profiles, {});
+    return {
+      charla: { ...DEFAULT_PROFILES.charla, ...saved.charla },
+      programador: { ...DEFAULT_PROFILES.programador, ...saved.programador },
+      agente: { ...DEFAULT_PROFILES.agente, ...saved.agente },
+    };
+  });
+  const [activeProfile, setActiveProfile] = useState<ChatProfileId>(() => {
+    const saved = loadFromStorage<ChatProfileId>(STORAGE_KEYS.activeProfile, 'charla');
+    return saved === 'programador' || saved === 'agente' ? saved : 'charla';
+  });
   const [params, setParams] = useState<GenerationParams>(() => ({
     ...DEFAULT_PARAMS,
     ...loadFromStorage<Partial<GenerationParams>>(STORAGE_KEYS.params, {}),
@@ -178,6 +232,56 @@ export default function App() {
       // Ignore
     }
   }, [memories]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.profiles, JSON.stringify(profiles));
+      localStorage.setItem(STORAGE_KEYS.activeProfile, JSON.stringify(activeProfile));
+    } catch {
+      // Ignore
+    }
+  }, [profiles, activeProfile]);
+
+  const handleChangeParams = (next: GenerationParams) => {
+    setParams(next);
+    setProfiles((prev) => ({
+      ...prev,
+      [activeProfile]: {
+        ...prev[activeProfile],
+        temperature: next.temperature,
+        topP: next.topP,
+        maxTokens: next.maxTokens,
+        repeatPenalty: next.repeatPenalty,
+        systemPrompt: next.systemPrompt,
+      },
+    }));
+  };
+
+  const handleChangeProfile = (nextId: ChatProfileId) => {
+    const target = profiles[nextId];
+    setActiveProfile(nextId);
+    setParams((prev) => ({
+      ...prev,
+      temperature: target.temperature,
+      topP: target.topP,
+      maxTokens: target.maxTokens,
+      repeatPenalty: target.repeatPenalty,
+      systemPrompt: target.systemPrompt,
+    }));
+    if (target.model) {
+      setLocalModel(target.model);
+    }
+  };
+
+  const handleResetToCharla = () => {
+    setProfiles({
+      charla: { ...DEFAULT_PROFILES.charla },
+      programador: { ...DEFAULT_PROFILES.programador },
+      agente: { ...DEFAULT_PROFILES.agente },
+    });
+    setActiveProfile('charla');
+    setParams({ ...DEFAULT_PARAMS });
+  };
 
   const generatedFiles = useMemo(
     () => generateGoProject(goConfig, customFiles),
@@ -676,6 +780,9 @@ export default function App() {
               conversation={activeConversation}
               backend={backend}
               onChangeBackend={setBackend}
+              activeProfile={activeProfile}
+              onChangeProfile={handleChangeProfile}
+              onResetToCharla={handleResetToCharla}
               llamaUrl={goConfig.llamaUrl}
               onChangeLlamaUrl={(url) => setGoConfig((prev) => ({ ...prev, llamaUrl: url }))}
               localStatus={localStatus}
@@ -687,7 +794,7 @@ export default function App() {
               geminiModel={geminiModel}
               onChangeGeminiModel={setGeminiModel}
               params={params}
-              onChangeParams={setParams}
+              onChangeParams={handleChangeParams}
               isStreaming={isStreaming}
               onSendMessage={handleSendMessage}
               onStopStreaming={handleStopStreaming}

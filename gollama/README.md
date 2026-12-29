@@ -1,6 +1,6 @@
 # GoLlama (Go 1.22 + llama.cpp)
 
-Chat local en Go con **memoria de errores y confirmación obligatoria antes de guardar**.
+Chat local en Go con **archivo `.env`**, **3 perfiles separados (`charla`, `programador`, `agente`)** y **memoria de errores con confirmación antes de guardar**.
 
 ## 1. Inicia llama-server
 
@@ -8,30 +8,38 @@ Chat local en Go con **memoria de errores y confirmación obligatoria antes de g
 llama-server -m ./tu-modelo.gguf -c 4096 -ngl 35 --port 8080
 ```
 
-## 2. Ejecuta GoLlama
+## 2. Configura `.env`
+
+Edita `gollama/.env` (o copia `.env.example` a `.env`) para ajustar URL, modelo, prompt del sistema, temperatura, `top_p`, `max_tokens` y `repeat_penalty` por cada perfil:
+
+- **`charla`** (perfil por defecto y al restablecer)
+- **`programador`** (código, temperatura baja)
+- **`agente`** (pasos precisos y uso de memoria/herramientas)
+
+## 3. Ejecuta GoLlama
 
 ```bash
-# Consola (CLI)
+# Consola (CLI) - inicia en el perfil de .env (charla)
 go run . -mode cli
+
+# Forzar perfil o archivo .env distinto
+go run . -mode cli -profile programador
+go run . -mode cli -env otro-modelo.env
 
 # Web (http://localhost:8081)
 go run . -mode web
-
-# Ambos
-go run . -mode both
 ```
 
-## Memoria de errores con confirmación
+## Comandos en CLI
 
-Los recuerdos se guardan en `data/errors_memory.json` y se inyectan automáticamente en el prompt del sistema antes de cada pregunta. Nada se guarda sin tu confirmación:
-
-- **Consola (`-mode cli`):** cuando el modelo pide `guardar_error` (o usas `/guardar`), Go te muestra el error y la solución y pregunta `¿Guardar este error en data/errors_memory.json? [s/N]:`.
-- **Comandos útiles en CLI:** `/memoria`, `/guardar`, `/olvidar <id>`, `/models`, `/reset`, `/salir`.
-- **Web (`-mode web`):** cuando el modelo propone `guardar_error`, aparece una tarjeta de confirmación en pantalla; `POST /api/memory` exige `"confirmed": true`.
-
-## 3. Compilar binario
-
-```bash
-make build
-./bin/gollama -mode cli
-```
+- `/perfil` — ver ajustes del perfil activo
+- `/perfil charla` | `/perfil programador` | `/perfil agente` — cambiar modo
+- `/recargar` — releer `.env` al instante sin reiniciar
+- `/restablecer` — volver a los ajustes iniciales de **`charla`**
+- `/memoria` — listar notas y errores guardados
+- `/guardar <nota>` — guardar nota rápida pidiendo confirmación `[s/N]`
+- `/guardar` — asistente paso a paso para guardar errores
+- `/olvidar <id>` — eliminar una entrada
+- `/models` — listar modelos de `llama-server`
+- `/reset` — limpiar historial de conversación actual
+- `/salir` — salir

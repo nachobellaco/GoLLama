@@ -12,6 +12,7 @@ import {
 import {
   ChatBackendMode,
   ChatMessage,
+  ChatProfileId,
   Conversation,
   GenerationParams,
   LocalConnectionStatus,
@@ -24,6 +25,9 @@ interface ChatViewProps {
   conversation: Conversation;
   backend: ChatBackendMode;
   onChangeBackend: (mode: ChatBackendMode) => void;
+  activeProfile: ChatProfileId;
+  onChangeProfile: (profile: ChatProfileId) => void;
+  onResetToCharla: () => void;
   llamaUrl: string;
   onChangeLlamaUrl: (url: string) => void;
   localStatus: LocalConnectionStatus;
@@ -57,6 +61,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   conversation,
   backend,
   onChangeBackend,
+  activeProfile,
+  onChangeProfile,
+  onResetToCharla,
   llamaUrl,
   onChangeLlamaUrl,
   localStatus,
@@ -169,19 +176,46 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </button>
             </div>
 
+            <div
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-200/70 dark:bg-[#161B22] border border-slate-200 dark:border-[#21262D]"
+              role="group"
+              aria-label="Perfil de conversación"
+            >
+              {(
+                [
+                  { id: 'charla', label: 'Charla' },
+                  { id: 'programador', label: 'Programador' },
+                  { id: 'agente', label: 'Agente' },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => onChangeProfile(p.id)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    activeProfile === p.id
+                      ? 'bg-[#00ADD8]/15 text-[#007D9C] dark:text-[#56C8E8]'
+                      : 'text-slate-600 dark:text-[#8B949E] hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
             {backend === 'gemini' ? (
               <select
                 aria-label="Modelo de prueba"
                 value={geminiModel}
                 onChange={(e) => onChangeGeminiModel(e.target.value as 'gemini-helium' | 'gemini-3.5-flash-lite')}
-                className="text-xs font-mono bg-transparent border border-slate-200 dark:border-[#30363D] rounded-md px-2.5 py-1.5 text-slate-700 dark:text-[#C9D1D9] cursor-pointer"
+                className="hidden md:block text-xs font-mono bg-transparent border border-slate-200 dark:border-[#30363D] rounded-md px-2.5 py-1.5 text-slate-700 dark:text-[#C9D1D9] cursor-pointer"
               >
                 <option value="gemini-helium">gemini-helium</option>
                 <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (rápido)</option>
               </select>
             ) : (
-              <div className="hidden sm:flex items-center gap-2 text-xs text-slate-600 dark:text-[#8B949E] min-w-0">
-                <span className="font-mono truncate max-w-[200px]">{llamaUrl}</span>
+              <div className="hidden xl:flex items-center gap-2 text-xs text-slate-600 dark:text-[#8B949E] min-w-0">
+                <span className="font-mono truncate max-w-[180px]">{llamaUrl}</span>
                 <span aria-hidden="true">·</span>
                 <span
                   className={
@@ -636,6 +670,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 className="accent-[#00ADD8] w-4 h-4"
               />
             </label>
+
+            <button
+              type="button"
+              onClick={onResetToCharla}
+              className="w-full mt-2 px-3 py-2 rounded-md border border-slate-300 dark:border-[#30363D] text-xs font-medium text-slate-700 dark:text-[#C9D1D9] hover:bg-slate-100 dark:hover:bg-[#161B22] transition-colors cursor-pointer"
+            >
+              Restablecer ajustes (Charla)
+            </button>
           </div>
           {backend === 'gemini' && (
             <p className="text-[11px] leading-relaxed text-slate-500 dark:text-[#8B949E]">

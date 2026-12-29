@@ -25,13 +25,37 @@ import (
 var embeddedWeb embed.FS
 
 func main() {
-	cfg := config.Load()
-
-	flag.StringVar(&cfg.Mode, "mode", cfg.Mode, "Modo de ejecución: web, cli o both")
-	flag.StringVar(&cfg.ServerAddr, "addr", cfg.ServerAddr, "Dirección HTTP del servidor web")
-	flag.StringVar(&cfg.LlamaURL, "llama-url", cfg.LlamaURL, "URL base de llama-server")
-	flag.StringVar(&cfg.SystemText, "system", cfg.SystemText, "Prompt de sistema inicial")
+	envFile := flag.String("env", ".env", "Ruta al archivo .env de configuración")
+	modeFlag := flag.String("mode", "", "Modo de ejecución: web, cli o both")
+	addrFlag := flag.String("addr", "", "Dirección HTTP del servidor web")
+	llamaURLFlag := flag.String("llama-url", "", "URL base de llama-server")
+	profileFlag := flag.String("profile", "", "Perfil inicial: charla, programador o agente")
 	flag.Parse()
+
+	cfg, err := config.Load(*envFile)
+	if err != nil {
+		log.Fatalf("no se pudo cargar configuración: %v", err)
+	}
+	if *modeFlag != "" {
+		cfg.Mode = *modeFlag
+	}
+	if *addrFlag != "" {
+		cfg.ServerAddr = *addrFlag
+	}
+	if *llamaURLFlag != "" {
+		cfg.LlamaURL = *llamaURLFlag
+	}
+	if *profileFlag != "" {
+		if !cfg.SetProfile(*profileFlag) {
+			log.Printf("Perfil %q no reconocido; usando %q", *profileFlag, cfg.Profile)
+		}
+	}
+
+	if cfg.EnvLoaded {
+		log.Printf("Configuración cargada desde %s (perfil activo: %s)", cfg.EnvFile, cfg.Profile)
+	} else {
+		log.Printf("No se encontró %s; usando valores iniciales (perfil activo: %s)", cfg.EnvFile, cfg.Profile)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -60,7 +84,7 @@ func main() {
 	}
 	httpSrv := &http.Server{
 		Addr:              cfg.ServerAddr,
-		Handler:           server.New(cfg, client, st, mem, webFS),
+		Handler:           server.New(&cfg, client, st, mem, webFS),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -74,7 +98,7 @@ func main() {
 	}
 
 	if cfg.Mode == "cli" || cfg.Mode == "both" {
-		if err := cli.Run(ctx, cfg, client, mem); err != nil {
+		if err := cli.Run(ctx, &cfg, client, mem); err != nil {
 			log.Fatalf("error en CLI: %v", err)
 		}
 		stop()

@@ -25,17 +25,20 @@ type searchErrorArgs struct {
 	Query string `json:"consulta"`
 }
 
-// Run inicia una sesión de chat interactiva con memoria de errores y confirmación antes de guardar.
-func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memory.Store) error {
+// Run inicia una sesión de chat interactiva con perfiles (.env) y memoria con confirmación.
+func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *memory.Store) error {
 	reader := bufio.NewReader(os.Stdin)
 	history := []llama.Message{}
 
 	fmt.Printf("GoLlama CLI conectado a %s\n", cfg.LlamaURL)
-	fmt.Println("Comandos: /memoria, /guardar, /olvidar <id>, /models, /reset, /salir")
-	fmt.Println(strings.Repeat("-", 60))
+	printActiveProfile(cfg)
+	fmt.Println("Comandos: /perfil [charla|programador|agente], /recargar, /restablecer")
+	fmt.Println("          /memoria, /guardar [nota], /olvidar <id>, /models, /reset, /salir")
+	fmt.Println(strings.Repeat("-", 64))
 
 	for {
-		fmt.Print("\nTú > ")
+		active := cfg.ActiveProfile()
+		fmt.Printf("\n[%s] Tú > ", active.Name)
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			return nil
@@ -52,7 +55,37 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 
 		case prompt == "/reset":
 			history = nil
-			fmt.Println("Historial reiniciado (la memoria de errores sigue guardada).")
+			fmt.Println("Historial reiniciado (la memoria y el perfil se mantienen).")
+			continue
+
+		case prompt == "/restablecer":
+			cfg.ResetToCharlaDefaults()
+			history = nil
+			fmt.Println("Ajustes restablecidos a los valores iniciales de modo charla.")
+			printActiveProfile(cfg)
+			continue
+
+		case prompt == "/recargar":
+			if err := cfg.Reload(); err != nil {
+				fmt.Printf("Error recargando %s: %v\n", cfg.EnvFile, err)
+				continue
+			}
+			fmt.Printf("Configuración recargada desde %s.\n", cfg.EnvFile)
+			printActiveProfile(cfg)
+			continue
+
+		case prompt == "/perfil":
+			printActiveProfile(cfg)
+			continue
+
+		case strings.HasPrefix(prompt, "/perfil "):
+			target := strings.TrimSpace(strings.TrimPrefix(prompt, "/perfil "))
+			if !cfg.SetProfile(target) {
+				fmt.Println("Perfil no válido. Usa: charla, programador o agente.")
+				continue
+			}
+			fmt.Printf("Perfil cambiado a %s.\n", cfg.ActiveProfile().Label)
+			printActiveProfile(cfg)
 			continue
 
 		case prompt == "/models":
@@ -119,25 +152,31 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 			continue
 		}
 
+		active = cfg.ActiveProfile()
 		history = append(history, llama.Message{Role: "user", Content: prompt})
 
-		sysText := cfg.SystemText + mem.FormatSystemBlock(prompt, 8)
+		sysText := active.SystemText + mem.FormatSystemBlock(prompt, 8)
 		reqMsgs := make([]llama.Message, 0, len(history)+1)
 		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
 		reqMsgs = append(reqMsgs, history...)
 
-		start := time.Now()
-		tools := llama.MemoryTools()
+		var tools []llama.Tool
+		if active.EnableTools {
+			tools = llama.MemoryTools()
+		}
 
+		start := time.Now()
 		for round := 0; round < 3; round++ {
 			fmt.Print("IA > ")
 			res, err := client.ChatStream(ctx, llama.ChatRequest{
-				Messages:    reqMsgs,
-				Tools:       tools,
-				Stream:      true,
-				Temperature: 0.25,
-				TopP:        0.8,
-				MaxTokens:   1024,
+				Model:         active.Model,
+				Messages:      reqMsgs,
+				Tools:         tools,
+				Stream:        true,
+				Temperature:   active.Temperature,
+				TopP:          active.TopP,
+				MaxTokens:     active.MaxTokens,
+				RepeatPenalty: active.RepeatPenalty,
 			}, func(delta string, _ llama.StreamChunk) error {
 				fmt.Print(delta)
 				return nil
@@ -153,7 +192,8 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 			if len(res.ToolCalls) == 0 {
 				history = append(history, llama.Message{Role: "assistant", Content: res.Text})
 				if res.Timings != nil && res.Timings.PredictedPerSecond > 0 {
-					fmt.Printf("[%d tokens · %.1f tok/s · %s]\n",
+					fmt.Printf("[%s · %d tokens · %.1f tok/s · %s]\n",
+						active.Name,
 						res.Timings.PredictedN,
 						res.Timings.PredictedPerSecond,
 						time.Since(start).Round(time.Millisecond),
@@ -205,6 +245,16 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 			}
 		}
 	}
+}
+
+func printActiveProfile(cfg *config.Config) {
+	p := cfg.ActiveProfile()
+	model := p.Model
+	if model == "" {
+		model = "(por defecto de llama-server)"
+	}
+	fmt.Printf("Perfil: %s | modelo: %s | temp: %.2f | top_p: %.2f | max_tokens: %d | repeat: %.2f | tools: %v\n",
+		p.Label, model, p.Temperature, p.TopP, p.MaxTokens, p.RepeatPenalty, p.EnableTools)
 }
 
 func confirmSave(reader *bufio.Reader, args saveErrorArgs) bool {

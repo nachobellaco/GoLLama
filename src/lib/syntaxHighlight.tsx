@@ -25,7 +25,7 @@ function tokenizeLine(line: string, language: GeneratedFile['language']): Token[
   const trimmed = line.trimStart();
   if (
     (language === 'go' && trimmed.startsWith('//')) ||
-    ((language === 'makefile' || language === 'dockerfile' || language === 'mod') && trimmed.startsWith('#'))
+    ((language === 'makefile' || language === 'dockerfile' || language === 'mod' || language === 'env') && trimmed.startsWith('#'))
   ) {
     return [{ text: line, kind: 'comment' }];
   }
