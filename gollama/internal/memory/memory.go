@@ -192,9 +192,11 @@ func (s *Store) FormatSystemBlock(query string, limit int) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\nErrores previos confirmados que no debes repetir:\n")
+	b.WriteString("\n\nMemoria confirmada del usuario (hechos y errores que no debes repetir):\n")
 	for i, e := range entries {
-		if e.Context != "" {
+		if e.Context == "nota" || e.Error == e.Solution {
+			fmt.Fprintf(&b, "%d. Nota recordada: %s\n", i+1, e.Solution)
+		} else if e.Context != "" {
 			fmt.Fprintf(&b, "%d. Error: %q (contexto: %s) -> Solución: %s\n", i+1, e.Error, e.Context, e.Solution)
 		} else {
 			fmt.Fprintf(&b, "%d. Error: %q -> Solución: %s\n", i+1, e.Error, e.Solution)

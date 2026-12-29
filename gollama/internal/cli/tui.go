@@ -73,7 +73,11 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 				continue
 			}
 			for _, e := range entries {
-				fmt.Printf("[%s] %s -> %s (veces: %d)\n", e.ID, e.Error, e.Solution, e.Hits)
+				if e.Context == "nota" || e.Error == e.Solution {
+					fmt.Printf("[%s] Nota: %s (veces: %d)\n", e.ID, e.Solution, e.Hits)
+				} else {
+					fmt.Printf("[%s] %s -> %s (veces: %d)\n", e.ID, e.Error, e.Solution, e.Hits)
+				}
 			}
 			continue
 
@@ -84,6 +88,30 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 			} else {
 				fmt.Printf("No se encontró la regla %s.\n", id)
 			}
+			continue
+
+		case strings.HasPrefix(prompt, "/guardar "):
+			note := strings.TrimSpace(strings.TrimPrefix(prompt, "/guardar "))
+			if note == "" {
+				manualSave(reader, mem)
+				continue
+			}
+			args := saveErrorArgs{
+				Context:  "nota",
+				Error:    note,
+				Solution: note,
+				Tags:     []string{"nota"},
+			}
+			if !confirmSave(reader, args) {
+				fmt.Println("Guardado cancelado.")
+				continue
+			}
+			saved, err := mem.Save(args.Context, args.Error, args.Solution, args.Tags)
+			if err != nil {
+				fmt.Printf("Error al guardar: %v\n", err)
+				continue
+			}
+			fmt.Printf("Guardado en memoria (%s).\n", saved.ID)
 			continue
 
 		case prompt == "/guardar":
@@ -181,15 +209,19 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 
 func confirmSave(reader *bufio.Reader, args saveErrorArgs) bool {
 	fmt.Println("\n--- Confirmar guardado en memoria ---")
-	if args.Context != "" {
-		fmt.Printf("Contexto: %s\n", args.Context)
+	if args.Context == "nota" || args.Error == args.Solution {
+		fmt.Printf("Nota:     %s\n", args.Solution)
+	} else {
+		if args.Context != "" {
+			fmt.Printf("Contexto: %s\n", args.Context)
+		}
+		fmt.Printf("Error:    %s\n", args.Error)
+		fmt.Printf("Solución: %s\n", args.Solution)
+		if len(args.Tags) > 0 {
+			fmt.Printf("Tags:     %s\n", strings.Join(args.Tags, ", "))
+		}
 	}
-	fmt.Printf("Error:    %s\n", args.Error)
-	fmt.Printf("Solución: %s\n", args.Solution)
-	if len(args.Tags) > 0 {
-		fmt.Printf("Tags:     %s\n", strings.Join(args.Tags, ", "))
-	}
-	fmt.Print("¿Guardar este error en data/errors_memory.json? [s/N]: ")
+	fmt.Print("¿Guardar en data/errors_memory.json? [s/N]: ")
 	ans, err := reader.ReadString('\n')
 	if err != nil {
 		return false
