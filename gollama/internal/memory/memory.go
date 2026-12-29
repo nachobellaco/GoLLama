@@ -185,21 +185,38 @@ func (s *Store) Search(query string, limit int) []Entry {
 	return out
 }
 
-// FormatSystemBlock arma un bloque breve para inyectar en el prompt del sistema.
+// FormatSystemBlock arma bloques separados e inequívocos para hechos confirmados y errores resueltos.
 func (s *Store) FormatSystemBlock(query string, limit int) string {
 	entries := s.Search(query, limit)
 	if len(entries) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("\n\nMemoria confirmada del usuario (hechos y errores que no debes repetir):\n")
-	for i, e := range entries {
+
+	var notes []Entry
+	var errs []Entry
+	for _, e := range entries {
 		if e.Context == "nota" || e.Error == e.Solution {
-			fmt.Fprintf(&b, "%d. Nota recordada: %s\n", i+1, e.Solution)
-		} else if e.Context != "" {
-			fmt.Fprintf(&b, "%d. Error: %q (contexto: %s) -> Solución: %s\n", i+1, e.Error, e.Context, e.Solution)
+			notes = append(notes, e)
 		} else {
-			fmt.Fprintf(&b, "%d. Error: %q -> Solución: %s\n", i+1, e.Error, e.Solution)
+			errs = append(errs, e)
+		}
+	}
+
+	var b strings.Builder
+	if len(notes) > 0 {
+		b.WriteString("\n\nHechos confirmados del usuario (respóndelos SIEMPRE exactamente así, sin inventar nombres ni datos distintos):\n")
+		for i, e := range notes {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, e.Solution)
+		}
+	}
+	if len(errs) > 0 {
+		b.WriteString("\n\nErrores previos resueltos (evita repetir estos fallos):\n")
+		for i, e := range errs {
+			if e.Context != "" {
+				fmt.Fprintf(&b, "%d. Error: %q (contexto: %s) -> Solución: %s\n", i+1, e.Error, e.Context, e.Solution)
+			} else {
+				fmt.Fprintf(&b, "%d. Error: %q -> Solución: %s\n", i+1, e.Error, e.Solution)
+			}
 		}
 	}
 	return b.String()

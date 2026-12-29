@@ -121,7 +121,7 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 
 		history = append(history, llama.Message{Role: "user", Content: prompt})
 
-		sysText := cfg.SystemText + mem.FormatSystemBlock(prompt, 5)
+		sysText := cfg.SystemText + mem.FormatSystemBlock(prompt, 8)
 		reqMsgs := make([]llama.Message, 0, len(history)+1)
 		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
 		reqMsgs = append(reqMsgs, history...)
@@ -135,8 +135,8 @@ func Run(ctx context.Context, cfg config.Config, client *llama.Client, mem *memo
 				Messages:    reqMsgs,
 				Tools:       tools,
 				Stream:      true,
-				Temperature: 0.7,
-				TopP:        0.9,
+				Temperature: 0.25,
+				TopP:        0.8,
 				MaxTokens:   1024,
 			}, func(delta string, _ llama.StreamChunk) error {
 				fmt.Print(delta)
