@@ -1,0 +1,194 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/usuario/gollama/internal/config"
+	"github.com/usuario/gollama/internal/llama"
+	"github.com/usuario/gollama/internal/store"
+)
+
+type Server struct {
+	cfg   config.Config
+	llama *llama.Client
+	store *store.Store
+	webFS fs.FS
+}
+
+func New(cfg config.Config, client *llama.Client, st *store.Store, webFS fs.FS) http.Handler {
+	s := &Server{
+		cfg:   cfg,
+		llama: client,
+		store: st,
+		webFS: webFS,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/models", s.handleModels)
+	mux.HandleFunc("GET /api/conversations", s.handleListConversations)
+	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleDeleteConversation)
+	mux.HandleFunc("POST /api/chat", s.handleChat)
+
+	if webFS != nil {
+		mux.Handle("GET /", http.FileServerFS(webFS))
+	}
+
+	return withLogging(withCORS(mux))
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	llamaErr := s.llama.Health(ctx)
+	status := "ok"
+	errText := ""
+	if llamaErr != nil {
+		status = "degraded"
+		errText = llamaErr.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      status,
+		"llama_url":   s.cfg.LlamaURL,
+		"llama_error": errText,
+	})
+}
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	models, err := s.llama.ListModels(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": models})
+}
+
+func (s *Server) handleListConversations(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"conversations": s.store.List()})
+}
+
+func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.store.Delete(id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversación no encontrada"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+type chatPayload struct {
+	ConversationID string  `json:"conversation_id"`
+	Message        string  `json:"message"`
+	SystemPrompt   string  `json:"system_prompt"`
+	Model          string  `json:"model"`
+	Temperature    float64 `json:"temperature"`
+	TopP           float64 `json:"top_p"`
+	MaxTokens      int     `json:"max_tokens"`
+	RepeatPenalty  float64 `json:"repeat_penalty"`
+}
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	var in chatPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON inválido"})
+		return
+	}
+	in.Message = strings.TrimSpace(in.Message)
+	if in.Message == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "el mensaje no puede estar vacío"})
+		return
+	}
+
+	conv := s.store.GetOrCreate(in.ConversationID, in.Message)
+	_ = s.store.Append(conv.ID, llama.Message{Role: "user", Content: in.Message})
+
+	sys := strings.TrimSpace(in.SystemPrompt)
+	if sys == "" {
+		sys = s.cfg.SystemText
+	}
+
+	msgs := make([]llama.Message, 0, len(conv.Messages)+1)
+	msgs = append(msgs, llama.Message{Role: "system", Content: sys})
+	msgs = append(msgs, conv.Messages...)
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming no soportado"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	writeSSE(w, map[string]any{"conversation_id": conv.ID})
+	flusher.Flush()
+
+	req := llama.ChatRequest{
+		Model:         in.Model,
+		Messages:      msgs,
+		Stream:        true,
+		Temperature:   in.Temperature,
+		TopP:          in.TopP,
+		MaxTokens:     in.MaxTokens,
+		RepeatPenalty: in.RepeatPenalty,
+	}
+
+	reply, timings, err := s.llama.ChatStream(r.Context(), req, func(delta string, _ llama.StreamChunk) error {
+		writeSSE(w, map[string]any{"delta": delta})
+		flusher.Flush()
+		return nil
+	})
+	if err != nil {
+		writeSSE(w, map[string]any{"error": err.Error()})
+		flusher.Flush()
+		return
+	}
+
+	_ = s.store.Append(conv.ID, llama.Message{Role: "assistant", Content: reply})
+	writeSSE(w, map[string]any{"done": true, "timings": timings})
+	fmt.Fprint(w, "data: [DONE]\n\n")
+	flusher.Flush()
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeSSE(w http.ResponseWriter, v any) {
+	raw, _ := json.Marshal(v)
+	fmt.Fprintf(w, "data: %s\n\n", raw)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s (%s)", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+	})
+}
