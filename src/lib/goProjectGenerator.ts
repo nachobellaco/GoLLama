@@ -11,6 +11,8 @@ import envRaw from '../../gollama/.env?raw';
 import envExampleRaw from '../../gollama/.env.example?raw';
 import readmeRaw from '../../gollama/README.md?raw';
 import websearchGoRaw from '../../gollama/internal/websearch/search.go?raw';
+import sandboxGoRaw from '../../gollama/internal/sandbox/runner.go?raw';
+import plannerGoRaw from '../../gollama/internal/planner/plan.go?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
   moduleName: 'github.com/usuario/gollama',
@@ -1172,8 +1174,20 @@ export function generateGoProject(
     {
       path: 'internal/memory/memory.go',
       language: 'go',
-      description: 'Memoria local de errores y hechos (data/errors_memory.json) con búsqueda e inyección separada.',
+      description: 'Memoria local de errores y hechos (data/errors_memory.json) con búsqueda semántica opcional vía nomic-embed-text.',
       content: memoryGoRaw,
+    },
+    {
+      path: 'internal/sandbox/runner.go',
+      language: 'go',
+      description: 'Ejecutor seguro (sandbox) de scripts con validación de ruta, extensiones permitidas, timeout y límite de salida.',
+      content: sandboxGoRaw,
+    },
+    {
+      path: 'internal/planner/plan.go',
+      language: 'go',
+      description: 'Planificador persistente de tareas (data/current_plan.json) para /plan y /ejecutar en modo agente.',
+      content: plannerGoRaw,
     },
     {
       path: 'internal/store/history.go',

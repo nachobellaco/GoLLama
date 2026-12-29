@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,6 +18,8 @@ import (
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/memory"
+	"github.com/usuario/gollama/internal/planner"
+	"github.com/usuario/gollama/internal/sandbox"
 	"github.com/usuario/gollama/internal/websearch"
 )
 
@@ -43,15 +47,16 @@ type fetchWebArgs struct {
 func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *memory.Store) error {
 	reader := bufio.NewReader(os.Stdin)
 	history := []llama.Message{}
-
-	if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
-		fmt.Print(enableBracketedPaste)
-		defer fmt.Print(disableBracketedPaste)
+	router := newModelRouter(cfg, client)
+	planStore, planErr := planner.New(cfg.DataDir)
+	if planErr != nil {
+		fmt.Printf("Aviso: no se pudo inicializar data/current_plan.json (%v)\n", planErr)
 	}
 
 	fmt.Printf("GoLlama CLI conectado a %s\n", cfg.LlamaURL)
 	printActiveProfile(cfg)
-	fmt.Println("Escribe /ayuda para ver todos los comandos, /archivo <ruta> [orden] para leer archivos o /herramientas para ahorrar tokens.")
+	printQuickOrchestrationStatus(cfg)
+	fmt.Println("Escribe /ayuda para ver todos los comandos (/plan, /ejecutar, /sandbox, /modelos, /archivo, /herramientas).")
 	fmt.Println(strings.Repeat("-", 64))
 
 	for {
@@ -118,8 +123,67 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 				fmt.Printf("Error recargando %s: %v\n", cfg.EnvFile, err)
 				continue
 			}
+			router.refresh(cfg)
 			fmt.Printf("Configuración recargada desde %s.\n", cfg.EnvFile)
 			printActiveProfile(cfg)
+			printQuickOrchestrationStatus(cfg)
+			continue
+
+		case prompt == "/modelos" || prompt == "/multi":
+			printModelsRouterStatus(ctx, cfg, router)
+			continue
+
+		case strings.HasPrefix(prompt, "/modelos ") || strings.HasPrefix(prompt, "/multi "):
+			arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/modelos "), "/multi ")))
+			switch arg {
+			case "on", "si", "sí", "true", "1", "activar":
+				cfg.MultiModelEnabled = true
+				fmt.Println("Interruptor multi-modelo: ACTIVADO.")
+			case "off", "no", "false", "0", "desactivar":
+				cfg.MultiModelEnabled = false
+				fmt.Println("Interruptor multi-modelo: DESACTIVADO (todo usa LLAMA_URL).")
+			case "embed on", "embeddings on":
+				cfg.EmbedEnabled = true
+				fmt.Println("nomic-embed-text: ACTIVADO.")
+			case "embed off", "embeddings off":
+				cfg.EmbedEnabled = false
+				fmt.Println("nomic-embed-text: DESACTIVADO (búsqueda por palabras).")
+			default:
+				fmt.Println("Uso: /modelos | /modelos on | /modelos off | /modelos embed on | /modelos embed off")
+				continue
+			}
+			printModelsRouterStatus(ctx, cfg, router)
+			continue
+
+		case prompt == "/sandbox":
+			printSandboxStatus(cfg)
+			continue
+
+		case strings.HasPrefix(prompt, "/sandbox "):
+			handleSandboxCommand(cfg, strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox ")))
+			continue
+
+		case prompt == "/plan":
+			showCurrentPlan(planStore)
+			continue
+
+		case prompt == "/plan limpiar" || prompt == "/plan clear" || prompt == "/plan borrar":
+			if planStore != nil {
+				_ = planStore.Clear()
+			}
+			fmt.Println("Plan actual eliminado.")
+			continue
+
+		case strings.HasPrefix(prompt, "/plan "):
+			goal := strings.TrimSpace(strings.TrimPrefix(prompt, "/plan "))
+			createAgentPlan(ctx, cfg, router, mem, planStore, goal)
+			continue
+
+		case prompt == "/ejecutar" || strings.HasPrefix(prompt, "/ejecutar "):
+			rawArgs := strings.TrimSpace(strings.TrimPrefix(prompt, "/ejecutar"))
+			if runAgentExecutionLoop(ctx, reader, cfg, router, mem, planStore, rawArgs) {
+				return nil
+			}
 			continue
 
 		case prompt == "/perfil":
@@ -137,11 +201,13 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 			continue
 
 		case prompt == "/models":
-			models, err := client.ListModels(ctx)
+			activeClient, targetLabel := router.forRole(ctx, cfg, cfg.ActiveProfile().Name, false)
+			models, err := activeClient.ListModels(ctx)
 			if err != nil {
-				fmt.Printf("Error: %v\n", err)
+				fmt.Printf("Error (%s): %v\n", targetLabel, err)
 				continue
 			}
+			fmt.Printf("Modelos en %s:\n", targetLabel)
 			for _, m := range models {
 				fmt.Printf("- %s\n", m.ID)
 			}
@@ -207,7 +273,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 			prompt = pasted
 			isMultiline = true
 
-		case prompt == "/archivo" || prompt == "/leer" || prompt == "/file":
+		case prompt == "/archivo" || prompt == "/leer" || prompt == "/file" || prompt == "/resumir" || prompt == "/resume":
 			printArchivoUsage()
 			continue
 		}
@@ -260,27 +326,27 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 			}
 			userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, websearch.FormatPageForPrompt(page))
 			forceNoTools = true
-		} else if !isMultiline && (strings.HasPrefix(prompt, "/archivo ") || strings.HasPrefix(prompt, "/leer ") || strings.HasPrefix(prompt, "/file ")) {
-			rest := prompt
-			switch {
-			case strings.HasPrefix(rest, "/archivo "):
-				rest = strings.TrimPrefix(rest, "/archivo ")
-			case strings.HasPrefix(rest, "/leer "):
-				rest = strings.TrimPrefix(rest, "/leer ")
-			default:
-				rest = strings.TrimPrefix(rest, "/file ")
-			}
+		} else if !isMultiline && hasFileCommandPrefix(prompt) {
+			rest, isSummarizeAlias := stripFileCommandPrefix(prompt)
 			filePath, instruction := parsePathAndInstruction(rest)
 			if filePath == "" {
 				printArchivoUsage()
 				continue
 			}
 			if instruction == "" {
-				instruction = "Resume los puntos principales de este archivo en español."
+				if isSummarizeAlias {
+					instruction = "Resume este archivo de forma clara y concisa en español."
+				} else {
+					instruction = "Resume los puntos principales de este archivo en español."
+				}
 			}
 			content, totalRunes, truncated, err := readLocalTextFile(filePath, maxFilePromptChars)
 			if err != nil {
-				fmt.Printf("Error leyendo el archivo: %v\n", err)
+				if isDirPath(filePath) {
+					printDirectoryHint(filePath, isSummarizeAlias)
+				} else {
+					fmt.Printf("Error leyendo el archivo: %v\n", err)
+				}
 				continue
 			}
 			if truncated {
@@ -298,10 +364,12 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 
 		history = append(history, llama.Message{Role: "user", Content: userPrompt})
 
-		sysText := active.SystemText + mem.FormatSystemBlock(prompt, 8)
+		sysText := active.SystemText + mem.FormatSystemBlockWithEmbedder(ctx, router.embedder(cfg), prompt, 8)
 		reqMsgs := make([]llama.Message, 0, len(history)+1)
 		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
 		reqMsgs = append(reqMsgs, history...)
+
+		activeClient, targetLabel := router.forRole(ctx, cfg, active.Name, true)
 
 		var tools []llama.Tool
 		if !forceNoTools {
@@ -312,7 +380,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		start := time.Now()
 		for round := 0; round < 3; round++ {
 			fmt.Print("IA > ")
-			res, err := client.ChatStream(ctx, llama.ChatRequest{
+			res, err := activeClient.ChatStream(ctx, llama.ChatRequest{
 				Model:         active.Model,
 				Messages:      reqMsgs,
 				Tools:         tools,
@@ -340,8 +408,9 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 			if len(res.ToolCalls) == 0 {
 				history = append(history, llama.Message{Role: "assistant", Content: res.Text})
 				if res.Timings != nil && res.Timings.PredictedPerSecond > 0 {
-					fmt.Printf("[%s · %d tokens · %.1f tok/s · %s]\n",
+					fmt.Printf("[%s · %s · %d tokens · %.1f tok/s · %s]\n",
 						active.Name,
+						targetLabel,
 						res.Timings.PredictedN,
 						res.Timings.PredictedPerSecond,
 						time.Since(start).Round(time.Millisecond),
@@ -478,8 +547,21 @@ func printHelpMenu() {
 	fmt.Println("  /recargar                  Relee el archivo .env al instante sin reiniciar GoLlama.")
 	fmt.Println("  /restablecer               Vuelve a los valores iniciales de fábrica y activa charla.")
 
+	fmt.Println("\n[Orquestación, Sandbox y Multi-Modelo]")
+	fmt.Println("  /modelos                   Verifica los puertos de los 2 modelos y nomic-embed-text.")
+	fmt.Println("  /modelos on | off          Interruptor para repartir tareas entre LLAMA_URL y LLAMA_CODE_URL.")
+	fmt.Println("  /modelos embed on | off    Activa o desactiva el apoyo semántico de nomic-embed-text.")
+	fmt.Println("  /sandbox                   Muestra el estado de la ruta segura, timeout, sleep y extensiones.")
+	fmt.Println("  /sandbox <ruta>            Activa y fija la carpeta segura para ejecutar scripts.")
+	fmt.Println("  /sandbox on | off          Enciende o apaga la ejecución segura de scripts.")
+	fmt.Println("  /plan <objetivo>           Pasa a modo agente y organiza tareas en data/current_plan.json.")
+	fmt.Println("  /plan                      Muestra el plan activo y el estado de cada tarea (/plan limpiar).")
+	fmt.Println("  /ejecutar                  Inicia el bucle controlado (con sleep) sobre las tareas pendientes.")
+	fmt.Println("  /ejecutar <script> [orden] Prueba un script dentro del sandbox y analiza fallos con memoria.")
+	fmt.Println("  /ejecutar --pasos N        Limita las iteraciones máximas de esta ejecución.")
+
 	fmt.Println("\n[Sesión y modelo]")
-	fmt.Println("  /archivo <ruta> [orden]    Lee un archivo local de texto y responde tu orden (alias: /leer, /file).")
+	fmt.Println("  /archivo <ruta> [orden]    Lee un archivo local de texto y responde tu orden (alias: /leer, /file, /resumir, /resume).")
 	fmt.Println("                             Ej: /archivo ./guia.txt resumelo en 3 puntos")
 	fmt.Println("  /pegar                     Modo multilínea para pegar/escribir textos largos (termina con /fin).")
 	fmt.Println("  /models                    Lista los modelos cargados en llama-server.")
@@ -655,18 +737,80 @@ func manualSave(reader *bufio.Reader, mem *memory.Store) {
 }
 
 const (
-	enableBracketedPaste  = "\x1b[?2004h"
-	disableBracketedPaste = "\x1b[?2004l"
-	pasteStartSeq         = "\x1b[200~"
-	pasteEndSeq           = "\x1b[201~"
+	pasteStartSeq = "\x1b[200~"
+	pasteEndSeq   = "\x1b[201~"
 )
 
-func isTerminal(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil {
+func hasFileCommandPrefix(prompt string) bool {
+	return strings.HasPrefix(prompt, "/archivo ") ||
+		strings.HasPrefix(prompt, "/leer ") ||
+		strings.HasPrefix(prompt, "/file ") ||
+		strings.HasPrefix(prompt, "/resumir ") ||
+		strings.HasPrefix(prompt, "/resume ")
+}
+
+func stripFileCommandPrefix(prompt string) (rest string, isSummarize bool) {
+	switch {
+	case strings.HasPrefix(prompt, "/archivo "):
+		return strings.TrimPrefix(prompt, "/archivo "), false
+	case strings.HasPrefix(prompt, "/leer "):
+		return strings.TrimPrefix(prompt, "/leer "), false
+	case strings.HasPrefix(prompt, "/file "):
+		return strings.TrimPrefix(prompt, "/file "), false
+	case strings.HasPrefix(prompt, "/resumir "):
+		return strings.TrimPrefix(prompt, "/resumir "), true
+	default:
+		return strings.TrimPrefix(prompt, "/resume "), true
+	}
+}
+
+func isDirPath(rawPath string) bool {
+	if strings.ContainsRune(rawPath, 0) {
 		return false
 	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	info, err := os.Stat(filepath.Clean(rawPath))
+	return err == nil && info.IsDir()
+}
+
+func printDirectoryHint(dirPath string, isSummarize bool) {
+	cleanDir := filepath.Clean(dirPath)
+	entries, err := os.ReadDir(cleanDir)
+	cmd := "/archivo"
+	if isSummarize {
+		cmd = "/resumir"
+	}
+	if err != nil {
+		fmt.Printf("La ruta %q es una carpeta. Indica un archivo concreto (ej: %s %s).\n", cleanDir, cmd, filepath.Join(cleanDir, "archivo.txt"))
+		return
+	}
+	fmt.Printf("La ruta %q es una carpeta, no un archivo.\n", cleanDir)
+	var exampleFile string
+	shown := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".git" || name == "node_modules" || name == "dist" {
+			continue
+		}
+		if shown == 0 {
+			fmt.Println("Contenido disponible:")
+		}
+		if shown >= 20 {
+			fmt.Println("  ...")
+			break
+		}
+		if entry.IsDir() {
+			fmt.Printf("  [carpeta] %s/\n", name)
+		} else {
+			fmt.Printf("  [archivo] %s\n", name)
+			if exampleFile == "" {
+				exampleFile = filepath.Join(cleanDir, name)
+			}
+		}
+		shown++
+	}
+	if exampleFile != "" {
+		fmt.Printf("Ejemplo:\n  %s %s\n", cmd, exampleFile)
+	}
 }
 
 func consumePasteChunk(chunk string, buf *strings.Builder, inPaste, sawPaste *bool) {
@@ -809,11 +953,11 @@ const (
 )
 
 func printArchivoUsage() {
-	fmt.Println("Uso: /archivo <ruta> [orden]  (alias: /leer, /file)")
+	fmt.Println("Uso: /archivo <ruta> [orden]  (alias: /leer, /file, /resumir, /resume)")
 	fmt.Println("Ejemplos:")
 	fmt.Println("  /archivo ./guia.txt resumelo en 3 puntos")
+	fmt.Println("  /resumir ./guia.txt")
 	fmt.Println("  /archivo \"~/Documentos/mi guia.md\" saca las ideas principales")
-	fmt.Println("  /archivo ./notas.txt")
 }
 
 func expandHomePath(p string) string {
@@ -920,5 +1064,578 @@ func readLocalTextFile(rawPath string, maxChars int) (content string, totalRunes
 	}
 	return text, totalRunes, truncated, nil
 }
+
+// --- Enrutador multi-modelo (2 puertos llama-server + nomic-embed-text) ---
+
+type embedAdapter struct {
+	client *llama.Client
+	model  string
+}
+
+func (e *embedAdapter) Embed(ctx context.Context, texts []string) ([][]float64, error) {
+	embedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return e.client.Embed(embedCtx, e.model, texts)
+}
+
+type modelRouter struct {
+	primary *llama.Client
+	code    *llama.Client
+	embed   *llama.Client
+	custom  map[string]*llama.Client
+}
+
+func newModelRouter(cfg *config.Config, initialPrimary *llama.Client) *modelRouter {
+	r := &modelRouter{
+		primary: initialPrimary,
+		custom:  make(map[string]*llama.Client),
+	}
+	r.refresh(cfg)
+	return r
+}
+
+func (r *modelRouter) refresh(cfg *config.Config) {
+	r.primary = llama.NewClient(cfg.LlamaURL, cfg.APIKey)
+	r.code = llama.NewClient(cfg.LlamaCodeURL, cfg.APIKey)
+	r.embed = llama.NewClient(cfg.EmbedURL, cfg.APIKey)
+	r.custom = make(map[string]*llama.Client)
+	for name, p := range cfg.Profiles {
+		if strings.TrimSpace(p.URL) != "" {
+			r.custom[name] = llama.NewClient(p.URL, cfg.APIKey)
+		}
+	}
+}
+
+func (r *modelRouter) embedder(cfg *config.Config) memory.Embedder {
+	if !cfg.EmbedEnabled || strings.TrimSpace(cfg.EmbedURL) == "" || r.embed == nil {
+		return nil
+	}
+	return &embedAdapter{client: r.embed, model: cfg.EmbedModel}
+}
+
+func (r *modelRouter) forRole(ctx context.Context, cfg *config.Config, role string, announceFallback bool) (*llama.Client, string) {
+	targetURL := cfg.ResolveProfileURL(role)
+	if targetURL == r.primary.BaseURL() {
+		return r.primary, targetURL
+	}
+
+	var candidate *llama.Client
+	if c, ok := r.custom[role]; ok && c.BaseURL() == targetURL {
+		candidate = c
+	} else if r.code != nil && r.code.BaseURL() == targetURL {
+		candidate = r.code
+	} else {
+		candidate = llama.NewClient(targetURL, cfg.APIKey)
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	err := candidate.Health(pingCtx)
+	cancel()
+	if err != nil {
+		if announceFallback {
+			fmt.Printf("[Aviso multi-modelo: %s no responde; usando respaldo %s]\n", targetURL, r.primary.BaseURL())
+		}
+		return r.primary, r.primary.BaseURL()
+	}
+	return candidate, targetURL
+}
+
+func printQuickOrchestrationStatus(cfg *config.Config) {
+	mm := "OFF"
+	if cfg.MultiModelEnabled {
+		mm = fmt.Sprintf("ON (%s + %s)", cfg.LlamaURL, cfg.LlamaCodeURL)
+	}
+	em := "OFF"
+	if cfg.EmbedEnabled {
+		em = fmt.Sprintf("ON (%s @ %s)", cfg.EmbedModel, cfg.EmbedURL)
+	}
+	sb := "OFF"
+	if cfg.SandboxEnabled {
+		sb = fmt.Sprintf("ON (%s)", cfg.SandboxDir)
+	}
+	fmt.Printf("Multi-modelo: %s | Embeddings: %s | Sandbox: %s | Bucle: máx %d · sleep %ds\n",
+		mm, em, sb, cfg.AgentMaxLoops, cfg.AgentSleepSec)
+}
+
+func printModelsRouterStatus(ctx context.Context, cfg *config.Config, router *modelRouter) {
+	ping := func(c *llama.Client) string {
+		if c == nil || c.BaseURL() == "" {
+			return "no configurado"
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		if err := c.Health(pCtx); err != nil {
+			return "SIN RESPUESTA"
+		}
+		return "OK"
+	}
+
+	mmState := "OFF"
+	if cfg.MultiModelEnabled {
+		mmState = "ON"
+	}
+	emState := "OFF"
+	if cfg.EmbedEnabled {
+		emState = "ON"
+	}
+
+	fmt.Println("\n=== ESTADO DE MODELOS Y PUERTOS ===")
+	fmt.Printf("  Interruptor multi-modelo: [%s]\n", mmState)
+	fmt.Printf("  Modelo 1 (charla/agente): %s -> %s\n", cfg.LlamaURL, ping(router.primary))
+	fmt.Printf("  Modelo 2 (programador):   %s -> %s\n", cfg.LlamaCodeURL, ping(router.code))
+	fmt.Printf("  Embeddings (%s): [%s] %s -> %s\n", cfg.EmbedModel, emState, cfg.EmbedURL, ping(router.embed))
+	fmt.Printf("  Enrutamiento actual: charla=%s | programador=%s | agente=%s\n",
+		cfg.ResolveProfileURL("charla"), cfg.ResolveProfileURL("programador"), cfg.ResolveProfileURL("agente"))
+}
+
+func printSandboxStatus(cfg *config.Config) {
+	state := "OFF"
+	if cfg.SandboxEnabled {
+		state = "ON"
+	}
+	dirDisplay := cfg.SandboxDir
+	if resolved, err := sandbox.ResolveSafeRoot(cfg.SandboxDir); err == nil {
+		dirDisplay = resolved
+	}
+	fmt.Println("\n=== RUTA SEGURA (SANDBOX) ===")
+	fmt.Printf("  Estado:      [%s]\n", state)
+	fmt.Printf("  Carpeta:     %s\n", dirDisplay)
+	fmt.Printf("  Extensiones: %s\n", strings.Join(cfg.SandboxAllowedExt, ", "))
+	fmt.Printf("  Timeout:     %ds por script | Salida máx.: %d caracteres\n", cfg.SandboxTimeoutSec, cfg.SandboxMaxOutputChars)
+	fmt.Printf("  Bucle:       máx. %d iteraciones | Pausa (sleep): %ds\n", cfg.AgentMaxLoops, cfg.AgentSleepSec)
+	fmt.Println("  Uso: /sandbox <ruta> | /sandbox on | /sandbox off")
+}
+
+func handleSandboxCommand(cfg *config.Config, arg string) {
+	lower := strings.ToLower(strings.TrimSpace(arg))
+	switch lower {
+	case "off", "no", "false", "0", "desactivar":
+		cfg.SandboxEnabled = false
+		fmt.Println("Sandbox DESACTIVADO. No se ejecutarán scripts.")
+		return
+	case "on", "si", "sí", "true", "1", "activar":
+		resolved, err := sandbox.ResolveSafeRoot(cfg.SandboxDir)
+		if err != nil {
+			fmt.Printf("No se pudo activar sandbox: %v\n", err)
+			return
+		}
+		cfg.SandboxDir = resolved
+		cfg.SandboxEnabled = true
+		fmt.Printf("Sandbox ACTIVADO en %s.\n", resolved)
+		printSandboxStatus(cfg)
+		return
+	}
+
+	rawPath, _ := parsePathAndInstruction(arg)
+	resolved, err := sandbox.ResolveSafeRoot(rawPath)
+	if err != nil {
+		fmt.Printf("No se pudo configurar la ruta segura: %v\n", err)
+		return
+	}
+	cfg.SandboxDir = resolved
+	cfg.SandboxEnabled = true
+	fmt.Printf("Ruta segura activada y verificada: %s\n", resolved)
+	printSandboxStatus(cfg)
+}
+
+func showCurrentPlan(planStore *planner.Store) {
+	if planStore == nil {
+		fmt.Println("El almacén de planes no está disponible.")
+		return
+	}
+	p, err := planStore.Load()
+	if err != nil {
+		fmt.Printf("Error leyendo el plan: %v\n", err)
+		return
+	}
+	if p == nil || len(p.Tasks) == 0 {
+		fmt.Println("No hay ningún plan activo. Crea uno con: /plan <objetivo>")
+		return
+	}
+	fmt.Printf("\n=== PLAN ACTIVO (%s) ===\n", p.Goal)
+	for _, t := range p.Tasks {
+		icon := "[ ]"
+		switch t.Status {
+		case "ok":
+			icon = "[OK]"
+		case "error":
+			icon = "[ERR]"
+		case "en_curso":
+			icon = "[...]"
+		}
+		scriptInfo := ""
+		if t.Script != "" {
+			scriptInfo = " · script: " + t.Script
+		}
+		fmt.Printf("  %s #%d (%s%s) %s\n", icon, t.ID, t.Role, scriptInfo, t.Title)
+		if t.Result != "" {
+			fmt.Printf("       -> %s\n", truncateOneLine(t.Result, 110))
+		}
+	}
+	fmt.Println("Usa /ejecutar para iniciar el bucle controlado o /plan limpiar para borrarlo.")
+}
+
+func createAgentPlan(ctx context.Context, cfg *config.Config, router *modelRouter, mem *memory.Store, planStore *planner.Store, goal string) {
+	if strings.TrimSpace(goal) == "" {
+		fmt.Println("Uso: /plan <objetivo>")
+		return
+	}
+	cfg.SetProfile("agente")
+	active := cfg.ActiveProfile()
+	activeClient, targetLabel := router.forRole(ctx, cfg, "agente", true)
+
+	fmt.Printf("\n[Modo agente · planificador %s] Organizando tareas para: %s\n", targetLabel, goal)
+	memBlock := mem.FormatSystemBlockWithEmbedder(ctx, router.embedder(cfg), goal, 6)
+
+	sysPrompt := active.SystemText + memBlock +
+		"\n\nEres un planificador técnico. Divide el objetivo en 2 a 6 tareas concretas y ordenadas. " +
+		"Responde ÚNICAMENTE con JSON válido usando este formato exacto:\n" +
+		`{"tareas":[{"id":1,"titulo":"descripción breve","rol":"agente o programador","script":"archivo.py opcional"}]}` +
+		"\nUsa rol \"programador\" para escribir/probar/corregir código o scripts y rol \"agente\" para planear, analizar o resumir." +
+		" Solo rellena \"script\" con ruta relativa (ej: prueba.py) si la tarea involucra un archivo de script dentro del sandbox."
+
+	res, err := activeClient.ChatStream(ctx, llama.ChatRequest{
+		Model: active.Model,
+		Messages: []llama.Message{
+			{Role: "system", Content: sysPrompt},
+			{Role: "user", Content: goal},
+		},
+		Stream:        true,
+		Temperature:   0.15,
+		TopP:          0.8,
+		MaxTokens:     900,
+		RepeatPenalty: 1.05,
+	}, func(_ string, _ llama.StreamChunk) error {
+		return nil
+	})
+	if err != nil {
+		fmt.Printf("Error generando el plan: %v\n", err)
+		return
+	}
+
+	plan := planner.ParseTasksFromLLM(goal, res.Text)
+	if planStore != nil {
+		if err := planStore.Save(plan); err != nil {
+			fmt.Printf("Aviso: no se pudo guardar el plan en disco: %v\n", err)
+		}
+	}
+	showCurrentPlan(planStore)
+}
+
+func runAgentExecutionLoop(ctx context.Context, reader *bufio.Reader, cfg *config.Config, router *modelRouter, mem *memory.Store, planStore *planner.Store, rawArgs string) (interrupted bool) {
+	if planStore == nil {
+		fmt.Println("El almacén de planes no está disponible.")
+		return false
+	}
+
+	cfg.SetProfile("agente")
+	maxLoops := cfg.AgentMaxLoops
+	sleepDur := time.Duration(cfg.AgentSleepSec) * time.Second
+
+	// Soporta: /ejecutar --pasos N  o  /ejecutar script.py [orden]
+	remainingArgs := strings.TrimSpace(rawArgs)
+	if strings.HasPrefix(remainingArgs, "--pasos ") {
+		parts := strings.Fields(remainingArgs)
+		if len(parts) >= 2 {
+			if n, err := strconv.Atoi(parts[1]); err == nil && n > 0 && n <= 30 {
+				maxLoops = n
+			}
+			remainingArgs = strings.TrimSpace(strings.Join(parts[2:], " "))
+		}
+	}
+
+	var plan *planner.Plan
+	var err error
+	if remainingArgs != "" {
+		scriptName, order := parsePathAndInstruction(remainingArgs)
+		if order == "" {
+			order = fmt.Sprintf("Ejecuta %s dentro del sandbox, verifica el resultado y explica si hay errores.", scriptName)
+		}
+		plan = &planner.Plan{
+			Goal: order,
+			Tasks: []planner.Task{
+				{
+					ID:     1,
+					Title:  order,
+					Role:   "programador",
+					Script: scriptName,
+					Status: "pendiente",
+				},
+			},
+		}
+		_ = planStore.Save(plan)
+	} else {
+		plan, err = planStore.Load()
+		if err != nil {
+			fmt.Printf("Error cargando plan: %v\n", err)
+			return false
+		}
+		if plan == nil || len(plan.Tasks) == 0 {
+			fmt.Println("No hay tareas pendientes. Primero crea un plan con: /plan <objetivo>")
+			return false
+		}
+	}
+
+	fmt.Printf("\n=== INICIANDO BUCLE CONTROLADO (agente) ===\n")
+	fmt.Printf("Objetivo: %s | Máx. bucles: %d | Pausa (sleep): %s | Sandbox: %v\n",
+		plan.Goal, maxLoops, sleepDur, cfg.SandboxEnabled)
+
+	executed := 0
+	for i := range plan.Tasks {
+		if executed >= maxLoops {
+			fmt.Printf("\nSe alcanzó el límite de %d bucles (AGENT_MAX_LOOPS). Usa /ejecutar para continuar.\n", maxLoops)
+			break
+		}
+		if ctx.Err() != nil {
+			fmt.Println("\nEjecución interrumpida por Ctrl+C.")
+			return true
+		}
+		task := &plan.Tasks[i]
+		if task.Status == "ok" {
+			continue
+		}
+
+		executed++
+		task.Attempts++
+		task.Status = "en_curso"
+		_ = planStore.Save(plan)
+
+		role := task.Role
+		if role == "" {
+			role = "agente"
+		}
+		roleClient, targetLabel := router.forRole(ctx, cfg, role, true)
+		roleProfile := cfg.Profiles[role]
+		if roleProfile.Name == "" {
+			roleProfile = cfg.ActiveProfile()
+		}
+
+		fmt.Printf("\n[bucle %d/%d · tarea #%d · rol: %s @ %s] %s\n",
+			executed, maxLoops, task.ID, role, targetLabel, task.Title)
+
+		memQuery := task.Title + " " + task.Script
+		memBlock := mem.FormatSystemBlockWithEmbedder(ctx, router.embedder(cfg), memQuery, 6)
+
+		// Si la tarea apunta a un script existente y el sandbox está activo, lo ejecutamos de forma segura.
+		if task.Script != "" && cfg.SandboxEnabled {
+			safeRoot, rootErr := sandbox.ResolveSafeRoot(cfg.SandboxDir)
+			if rootErr == nil {
+				if _, valErr := sandbox.ValidateScriptPath(safeRoot, task.Script, cfg.SandboxAllowedExt); valErr == nil {
+					fmt.Printf("Ejecutando script seguro: %s (timeout %ds)...\n", task.Script, cfg.SandboxTimeoutSec)
+					runRes := sandbox.RunScript(ctx, sandbox.RunOptions{
+						SafeRoot:       safeRoot,
+						ScriptPath:     task.Script,
+						AllowedExts:    cfg.SandboxAllowedExt,
+						Timeout:        time.Duration(cfg.SandboxTimeoutSec) * time.Second,
+						MaxOutputChars: cfg.SandboxMaxOutputChars,
+					})
+					if runRes.ExitCode == 0 && runRes.Err == nil {
+						fmt.Printf("Script OK (%s)\n", runRes.Duration.Round(time.Millisecond))
+						if runRes.Output != "" {
+							fmt.Printf("Salida:\n%s\n", runRes.Output)
+						}
+						task.Status = "ok"
+						task.Result = "OK: " + truncateOneLine(runRes.Output, 160)
+						_ = planStore.Save(plan)
+						if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
+							fmt.Printf("[pausa de enfriamiento: %s...]\n", sleepDur)
+							if !sleepWithContext(ctx, sleepDur) {
+								return true
+							}
+						}
+						continue
+					}
+
+					// El script falló: pedimos diagnóstico al modelo de código con apoyo de memoria/nomic.
+					errSummary := ""
+					if runRes.Err != nil {
+						errSummary = runRes.Err.Error()
+					}
+					fmt.Printf("Error ejecutando %s (código %d): %s\n", task.Script, runRes.ExitCode, errSummary)
+					if runRes.Output != "" {
+						fmt.Printf("Salida/Error:\n%s\n", runRes.Output)
+					}
+
+					diagPrompt := fmt.Sprintf(
+						"El script %q falló al ejecutarse en el sandbox.\nCódigo de salida: %d\nError: %s\nSalida:\n%s\n\n"+
+							"Indica brevemente:\n1) Causa exacta del fallo.\n2) Solución concreta en una frase.\n3) Qué evitar en el futuro.",
+						task.Script, runRes.ExitCode, errSummary, runRes.Output,
+					)
+					fmt.Print("IA (diagnóstico) > ")
+					diagRes, diagErr := roleClient.ChatStream(ctx, llama.ChatRequest{
+						Model: roleProfile.Model,
+						Messages: []llama.Message{
+							{Role: "system", Content: roleProfile.SystemText + memBlock},
+							{Role: "user", Content: diagPrompt},
+						},
+						Stream:        true,
+						Temperature:   0.15,
+						TopP:          0.8,
+						MaxTokens:     700,
+						RepeatPenalty: 1.05,
+					}, func(delta string, _ llama.StreamChunk) error {
+						fmt.Print(delta)
+						return nil
+					})
+					fmt.Println()
+
+					if diagErr != nil && ctx.Err() != nil {
+						return true
+					}
+					task.Status = "error"
+					task.Result = truncateOneLine(errSummary+" "+runRes.Output, 160)
+					_ = planStore.Save(plan)
+
+					// Confirmación obligatoria antes de guardar el error de ejecución en memoria.
+					if diagErr == nil && strings.TrimSpace(diagRes.Text) != "" {
+						args := saveErrorArgs{
+							Context:  "sandbox:" + task.Script,
+							Error:    truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 220),
+							Solution: truncateOneLine(diagRes.Text, 320),
+							Tags:     []string{"sandbox", "ejecucion", strings.TrimPrefix(strings.ToLower(filepath.Ext(task.Script)), ".")},
+						}
+						if confirmSave(reader, args) {
+							if saved, saveErr := mem.Save(args.Context, args.Error, args.Solution, args.Tags); saveErr == nil {
+								fmt.Printf("Error y solución guardados en memoria (%s).\n", saved.ID)
+							} else {
+								fmt.Printf("No se pudo guardar en memoria: %v\n", saveErr)
+							}
+						} else {
+							fmt.Println("Guardado en memoria omitido.")
+						}
+					}
+
+					if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
+						fmt.Printf("[pausa de enfriamiento: %s...]\n", sleepDur)
+						if !sleepWithContext(ctx, sleepDur) {
+							return true
+						}
+					}
+					continue
+				}
+			}
+		}
+
+		// Tarea de razonamiento, redacción o generación de script.
+		taskPrompt := fmt.Sprintf("Objetivo general: %s\nTarea #%d: %s", plan.Goal, task.ID, task.Title)
+		if task.Script != "" {
+			taskPrompt += fmt.Sprintf("\nArchivo sugerido en sandbox: %s (si entregas código, inclúyelo en un único bloque ``` ... ```).", task.Script)
+		}
+
+		fmt.Printf("IA (%s) > ", role)
+		res, chatErr := roleClient.ChatStream(ctx, llama.ChatRequest{
+			Model: roleProfile.Model,
+			Messages: []llama.Message{
+				{Role: "system", Content: roleProfile.SystemText + memBlock},
+				{Role: "user", Content: taskPrompt},
+			},
+			Stream:        true,
+			Temperature:   roleProfile.Temperature,
+			TopP:          roleProfile.TopP,
+			MaxTokens:     roleProfile.MaxTokens,
+			RepeatPenalty: roleProfile.RepeatPenalty,
+		}, func(delta string, _ llama.StreamChunk) error {
+			fmt.Print(delta)
+			return nil
+		})
+		fmt.Println()
+
+		if chatErr != nil {
+			if ctx.Err() != nil {
+				fmt.Println("Inferencia cancelada. Sesión cerrada.")
+				return true
+			}
+			fmt.Printf("Error ejecutando tarea #%d: %v\n", task.ID, chatErr)
+			task.Status = "error"
+			task.Result = truncateOneLine(chatErr.Error(), 160)
+			_ = planStore.Save(plan)
+		} else {
+			task.Status = "ok"
+			task.Result = truncateOneLine(res.Text, 160)
+
+			// Si el sandbox está activo y el modelo entregó un bloque de código para task.Script, pedir confirmación para guardarlo.
+			if task.Script != "" && cfg.SandboxEnabled {
+				if codeBlock := extractFirstCodeBlock(res.Text); codeBlock != "" {
+					fmt.Printf("¿Guardar este script en %s/%s? [s/N]: ", cfg.SandboxDir, task.Script)
+					ans, readErr := reader.ReadString('\n')
+					if readErr == nil && isYesAnswer(ans) {
+						safeRoot, rootErr := sandbox.ResolveSafeRoot(cfg.SandboxDir)
+						if rootErr == nil {
+							if written, wErr := sandbox.WriteSafeScript(safeRoot, task.Script, codeBlock, cfg.SandboxAllowedExt); wErr == nil {
+								fmt.Printf("Script guardado en ruta segura: %s\n", written)
+							} else {
+								fmt.Printf("No se pudo guardar en sandbox: %v\n", wErr)
+							}
+						}
+					}
+				}
+			}
+			_ = planStore.Save(plan)
+		}
+
+		if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
+			fmt.Printf("[pausa de enfriamiento: %s...]\n", sleepDur)
+			if !sleepWithContext(ctx, sleepDur) {
+				fmt.Println("\nPausa interrumpida por Ctrl+C.")
+				return true
+			}
+		}
+	}
+
+	showCurrentPlan(planStore)
+	return false
+}
+
+var reCodeFence = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_+-]+)?\\s*\\n(.*?)```")
+
+func extractFirstCodeBlock(text string) string {
+	m := reCodeFence.FindStringSubmatch(text)
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(m[1]) + "\n"
+}
+
+func isYesAnswer(raw string) bool {
+	ans := strings.ToLower(strings.TrimSpace(raw))
+	return ans == "s" || ans == "si" || ans == "sí" || ans == "y" || ans == "yes"
+}
+
+func hasMorePending(tasks []planner.Task) bool {
+	for _, t := range tasks {
+		if t.Status != "ok" {
+			return true
+		}
+	}
+	return false
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func truncateOneLine(s string, maxRunes int) string {
+	one := strings.Join(strings.Fields(s), " ")
+	runes := []rune(one)
+	if len(runes) <= maxRunes {
+		return one
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
 
 

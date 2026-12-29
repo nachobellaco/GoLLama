@@ -1,8 +1,10 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +13,11 @@ import (
 	"time"
 	"unicode"
 )
+
+// Embedder define un cliente opcional de embeddings (p. ej. nomic-embed-text) para búsqueda semántica.
+type Embedder interface {
+	Embed(ctx context.Context, texts []string) ([][]float64, error)
+}
 
 // Entry representa un error resuelto guardado en disco para no repetirlo.
 type Entry struct {
@@ -26,9 +33,10 @@ type Entry struct {
 
 // Store gestiona la memoria local de errores en data/errors_memory.json.
 type Store struct {
-	mu       sync.RWMutex
-	filePath string
-	items    []Entry
+	mu         sync.RWMutex
+	filePath   string
+	items      []Entry
+	embedCache map[string][]float64
 }
 
 // New crea o carga el archivo de memoria de errores.
@@ -37,8 +45,9 @@ func New(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		filePath: filepath.Join(dataDir, "errors_memory.json"),
-		items:    []Entry{},
+		filePath:   filepath.Join(dataDir, "errors_memory.json"),
+		items:      []Entry{},
+		embedCache: make(map[string][]float64),
 	}
 	_ = s.load()
 	return s, nil
@@ -174,9 +183,116 @@ func (s *Store) Search(query string, limit int) []Entry {
 	return out
 }
 
+// SearchSemantic usa nomic-embed-text (con respaldo automático a búsqueda por palabras) para recuperar errores similares.
+func (s *Store) SearchSemantic(ctx context.Context, embedder Embedder, query string, limit int) []Entry {
+	query = strings.TrimSpace(query)
+	if embedder == nil || query == "" || limit <= 0 {
+		return s.Search(query, limit)
+	}
+
+	s.mu.RLock()
+	if len(s.items) == 0 {
+		s.mu.RUnlock()
+		return nil
+	}
+	snapshot := make([]Entry, len(s.items))
+	copy(snapshot, s.items)
+	var missingKeys []string
+	var missingTexts []string
+	vectors := make([][]float64, len(snapshot))
+	for i, e := range snapshot {
+		key := entryCacheKey(e)
+		if vec, ok := s.embedCache[key]; ok {
+			vectors[i] = vec
+		} else {
+			missingKeys = append(missingKeys, key)
+			missingTexts = append(missingTexts, "search_document: "+entryEmbedText(e))
+		}
+	}
+	s.mu.RUnlock()
+
+	batch := make([]string, 0, 1+len(missingTexts))
+	batch = append(batch, "search_query: "+query)
+	batch = append(batch, missingTexts...)
+
+	embedded, err := embedder.Embed(ctx, batch)
+	if err != nil || len(embedded) != len(batch) || len(embedded[0]) == 0 {
+		return s.Search(query, limit)
+	}
+	queryVec := embedded[0]
+
+	if len(missingKeys) > 0 {
+		s.mu.Lock()
+		if s.embedCache == nil {
+			s.embedCache = make(map[string][]float64)
+		}
+		for i, key := range missingKeys {
+			s.embedCache[key] = embedded[i+1]
+		}
+		for i, e := range snapshot {
+			if vectors[i] == nil {
+				vectors[i] = s.embedCache[entryCacheKey(e)]
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	terms := tokenize(query)
+	type scored struct {
+		entry Entry
+		score float64
+	}
+	var matches []scored
+	for i, e := range snapshot {
+		sim := cosineSimilarity(queryVec, vectors[i])
+		lex := 0.0
+		if len(terms) > 0 {
+			hay := tokenize(entryEmbedText(e))
+			hits := 0
+			for w := range terms {
+				if hay[w] {
+					hits++
+				}
+			}
+			lex = float64(hits) / float64(len(terms))
+		}
+		combined := sim + 0.12*lex
+		if sim >= 0.52 || lex > 0 {
+			matches = append(matches, scored{entry: e, score: combined})
+		}
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		return matches[i].entry.Hits > matches[j].entry.Hits
+	})
+
+	if len(matches) == 0 {
+		return nil
+	}
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	out := make([]Entry, len(matches))
+	for i, m := range matches {
+		out[i] = m.entry
+	}
+	return out
+}
+
 // FormatSystemBlock arma bloques separados e inequívocos para hechos confirmados y errores resueltos.
 func (s *Store) FormatSystemBlock(query string, limit int) string {
-	entries := s.Search(query, limit)
+	return formatEntriesBlock(s.Search(query, limit))
+}
+
+// FormatSystemBlockWithEmbedder usa embeddings semánticos cuando están disponibles (con respaldo léxico).
+func (s *Store) FormatSystemBlockWithEmbedder(ctx context.Context, embedder Embedder, query string, limit int) string {
+	return formatEntriesBlock(s.SearchSemantic(ctx, embedder, query, limit))
+}
+
+func formatEntriesBlock(entries []Entry) string {
 	if len(entries) == 0 {
 		return ""
 	}
@@ -209,6 +325,30 @@ func (s *Store) FormatSystemBlock(query string, limit int) string {
 		}
 	}
 	return b.String()
+}
+
+func entryCacheKey(e Entry) string {
+	return fmt.Sprintf("%s|%d", e.ID, e.UpdatedAt.UnixNano())
+}
+
+func entryEmbedText(e Entry) string {
+	return strings.TrimSpace(e.Context + " " + e.Error + " " + e.Solution + " " + strings.Join(e.Tags, " "))
+}
+
+func cosineSimilarity(a, b []float64) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 0
+	}
+	var dot, normA, normB float64
+	for i := range a {
+		dot += a[i] * b[i]
+		normA += a[i] * a[i]
+		normB += b[i] * b[i]
+	}
+	if normA == 0 || normB == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
 func tokenize(s string) map[string]bool {

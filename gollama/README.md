@@ -44,8 +44,28 @@ go run . -mode web
 - `/guardar <nota>` — guardar nota rápida pidiendo confirmación `[s/N]`
 - `/guardar` — asistente paso a paso para guardar errores
 - `/olvidar <id>` — eliminar una entrada
-- `/archivo <ruta> [orden]` — leer un archivo local de texto y responder tu orden (alias: `/leer`, `/file`)
+- `/archivo <ruta> [orden]` — leer un archivo local de texto y responder tu orden (alias: `/leer`, `/file`, `/resumir`, `/resume`)
 - `/pegar` — modo multilínea para pegar o escribir textos largos (termina con `/fin`)
+- `/modelos` (`on` | `off` | `embed on` | `embed off`) — interruptor y estado de los 2 modelos + `nomic-embed-text`
+- `/sandbox <ruta>` (`on` | `off`) — activar ruta segura para ejecutar scripts con timeout y `sleep`
+- `/plan <objetivo>` — organizar tareas en modo `agente` (`data/current_plan.json`)
+- `/ejecutar` (`<script> [orden]` | `--pasos N`) — ejecutar el bucle controlado con pausa y confirmación de errores en memoria
 - `/models` — listar modelos de `llama-server`
 - `/reset` — limpiar historial de conversación actual
 - `/salir` — salir
+
+## Modo multi-modelo (2 modelos + `nomic-embed-text`)
+
+```bash
+# Puerto 8080: Modelo 1 (charla / agente / planificador)
+llama-server -m ./modelo-general.gguf -c 4096 -ngl 35 --port 8080
+
+# Puerto 8082: Modelo 2 (programador / scripts)
+llama-server -m ./modelo-codigo.gguf -c 4096 -ngl 35 --port 8082
+
+# Puerto 8083: Embeddings semánticos (apoya memoria en ambos modelos)
+llama-server -m ./nomic-embed-text.gguf --embedding -c 2048 --port 8083
+```
+
+Luego en la CLI usa `/modelos on` (o `MULTI_MODEL_ENABLED=true` en `.env`), `/sandbox ./sandbox`, `/plan <tu objetivo>` y `/ejecutar`.
+

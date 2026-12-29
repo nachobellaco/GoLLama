@@ -234,6 +234,11 @@ func NewClient(baseURL, apiKey string) *Client {
 	}
 }
 
+// BaseURL devuelve la URL configurada de esta instancia de llama-server.
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
 // Health comprueba que llama-server esté listo para recibir peticiones.
 func (c *Client) Health(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/health", nil)
@@ -252,6 +257,63 @@ func (c *Client) Health(ctx context.Context) error {
 		return fmt.Errorf("llama-server respondió estado %d en /health", resp.StatusCode)
 	}
 	return nil
+}
+
+// Embed solicita vectores de embeddings compatibles con OpenAI (/v1/embeddings), p. ej. nomic-embed-text.
+func (c *Client) Embed(ctx context.Context, model string, texts []string) ([][]float64, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	body := map[string]any{
+		"input": texts,
+	}
+	if strings.TrimSpace(model) != "" {
+		body["model"] = strings.TrimSpace(model)
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/embeddings", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyAuth(req)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("error consultando embeddings (%s): %w", c.baseURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("embeddings (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+
+	var payload struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float64 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8*1024*1024)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("respuesta inválida de /v1/embeddings: %w", err)
+	}
+	if len(payload.Data) != len(texts) {
+		return nil, fmt.Errorf("embeddings devolvió %d vectores para %d textos", len(payload.Data), len(texts))
+	}
+	out := make([][]float64, len(texts))
+	for i, item := range payload.Data {
+		idx := item.Index
+		if idx < 0 || idx >= len(out) {
+			idx = i
+		}
+		out[idx] = item.Embedding
+	}
+	return out, nil
 }
 
 // ListModels consulta los modelos disponibles en /v1/models.

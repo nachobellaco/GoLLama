@@ -25,6 +25,7 @@ func (p *Profile) SyncFlags() {
 type Profile struct {
 	Name          string     `json:"name"`
 	Label         string     `json:"label"`
+	URL           string     `json:"url,omitempty"`
 	Model         string     `json:"model"`
 	SystemText    string     `json:"system"`
 	Temperature   float64    `json:"temperature"`
@@ -38,16 +39,28 @@ type Profile struct {
 
 // Config almacena los parámetros de ejecución de GoLlama y los perfiles cargados desde .env.
 type Config struct {
-	EnvFile       string             `json:"env_file"`
-	EnvLoaded     bool               `json:"env_loaded"`
-	Mode          string             `json:"mode"`
-	ServerAddr    string             `json:"server_addr"`
-	LlamaURL      string             `json:"llama_url"`
-	APIKey        string             `json:"-"`
-	DataDir       string             `json:"data_dir"`
-	WebMaxResults int                `json:"web_max_results"`
-	Profile       string             `json:"profile"`
-	Profiles      map[string]Profile `json:"profiles"`
+	EnvFile               string             `json:"env_file"`
+	EnvLoaded             bool               `json:"env_loaded"`
+	Mode                  string             `json:"mode"`
+	ServerAddr            string             `json:"server_addr"`
+	LlamaURL              string             `json:"llama_url"`
+	LlamaCodeURL          string             `json:"llama_code_url"`
+	MultiModelEnabled     bool               `json:"multi_model_enabled"`
+	EmbedEnabled          bool               `json:"embed_enabled"`
+	EmbedURL              string             `json:"embed_url"`
+	EmbedModel            string             `json:"embed_model"`
+	APIKey                string             `json:"-"`
+	DataDir               string             `json:"data_dir"`
+	WebMaxResults         int                `json:"web_max_results"`
+	SandboxEnabled        bool               `json:"sandbox_enabled"`
+	SandboxDir            string             `json:"sandbox_dir"`
+	SandboxTimeoutSec     int                `json:"sandbox_timeout_sec"`
+	SandboxMaxOutputChars int                `json:"sandbox_max_output_chars"`
+	SandboxAllowedExt     []string           `json:"sandbox_allowed_ext"`
+	AgentMaxLoops         int                `json:"agent_max_loops"`
+	AgentSleepSec         int                `json:"agent_sleep_sec"`
+	Profile               string             `json:"profile"`
+	Profiles              map[string]Profile `json:"profiles"`
 }
 
 // DefaultProfiles devuelve los valores iniciales de fábrica para cada perfil.
@@ -170,6 +183,23 @@ func (c *Config) SetProfile(name string) bool {
 	return true
 }
 
+// ResolveProfileURL devuelve el puerto/URL de llama-server correspondiente al perfil o rol.
+// Con MULTI_MODEL_ENABLED=true, "programador" usa LLAMA_CODE_URL y los demás usan LLAMA_URL
+// (salvo que el perfil defina explícitamente CHARLA_URL/PROGRAMADOR_URL/AGENTE_URL).
+func (c *Config) ResolveProfileURL(profileName string) string {
+	norm, ok := NormalizeProfileName(profileName)
+	if !ok {
+		norm = c.Profile
+	}
+	if p, exists := c.Profiles[norm]; exists && strings.TrimSpace(p.URL) != "" {
+		return strings.TrimRight(strings.TrimSpace(p.URL), "/")
+	}
+	if c.MultiModelEnabled && norm == "programador" && strings.TrimSpace(c.LlamaCodeURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.LlamaCodeURL), "/")
+	}
+	return strings.TrimRight(strings.TrimSpace(c.LlamaURL), "/")
+}
+
 // NormalizeToolName normaliza un número o alias al identificador interno de la herramienta.
 func NormalizeToolName(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -255,6 +285,7 @@ func buildFromEnv(envFile string, loaded bool) Config {
 		p := Profile{
 			Name:          base.Name,
 			Label:         base.Label,
+			URL:           strings.TrimSpace(os.Getenv(prefix + "URL")),
 			Model:         envOr(prefix+"MODEL", envOr("LLAMA_MODEL", base.Model)),
 			SystemText:    envOr(prefix+"SYSTEM", envOr("GOLLAMA_SYSTEM", base.SystemText)),
 			Temperature:   envFloat(prefix+"TEMPERATURE", base.Temperature),
@@ -283,18 +314,69 @@ func buildFromEnv(envFile string, loaded bool) Config {
 		maxResults = 5
 	}
 
-	return Config{
-		EnvFile:       envFile,
-		EnvLoaded:     loaded,
-		Mode:          envOr("GOLLAMA_MODE", "both"),
-		ServerAddr:    envOr("GOLLAMA_ADDR", ":8081"),
-		LlamaURL:      envOr("LLAMA_URL", "http://127.0.0.1:8080"),
-		APIKey:        os.Getenv("LLAMA_API_KEY"),
-		DataDir:       envOr("GOLLAMA_DATA_DIR", "./data"),
-		WebMaxResults: maxResults,
-		Profile:       activeProfile,
-		Profiles:      profiles,
+	sandboxTimeout := envInt("SANDBOX_TIMEOUT_SEC", 20)
+	if sandboxTimeout <= 0 || sandboxTimeout > 300 {
+		sandboxTimeout = 20
 	}
+	sandboxMaxOut := envInt("SANDBOX_MAX_OUTPUT_CHARS", 4000)
+	if sandboxMaxOut < 500 || sandboxMaxOut > 12000 {
+		sandboxMaxOut = 4000
+	}
+	agentMaxLoops := envInt("AGENT_MAX_LOOPS", 5)
+	if agentMaxLoops <= 0 || agentMaxLoops > 30 {
+		agentMaxLoops = 5
+	}
+	agentSleepSec := envInt("AGENT_SLEEP_SEC", 3)
+	if agentSleepSec < 0 || agentSleepSec > 120 {
+		agentSleepSec = 3
+	}
+
+	return Config{
+		EnvFile:               envFile,
+		EnvLoaded:             loaded,
+		Mode:                  envOr("GOLLAMA_MODE", "both"),
+		ServerAddr:            envOr("GOLLAMA_ADDR", ":8081"),
+		LlamaURL:              strings.TrimRight(envOr("LLAMA_URL", "http://127.0.0.1:8080"), "/"),
+		LlamaCodeURL:          strings.TrimRight(envOr("LLAMA_CODE_URL", "http://127.0.0.1:8082"), "/"),
+		MultiModelEnabled:     envBool("MULTI_MODEL_ENABLED", false),
+		EmbedEnabled:          envBool("EMBED_ENABLED", true),
+		EmbedURL:              strings.TrimRight(envOr("EMBED_URL", "http://127.0.0.1:8083"), "/"),
+		EmbedModel:            envOr("EMBED_MODEL", "nomic-embed-text"),
+		APIKey:                os.Getenv("LLAMA_API_KEY"),
+		DataDir:               envOr("GOLLAMA_DATA_DIR", "./data"),
+		WebMaxResults:         maxResults,
+		SandboxEnabled:        envBool("SANDBOX_ENABLED", false),
+		SandboxDir:            envOr("SANDBOX_DIR", "./sandbox"),
+		SandboxTimeoutSec:     sandboxTimeout,
+		SandboxMaxOutputChars: sandboxMaxOut,
+		SandboxAllowedExt:     envCSV("SANDBOX_ALLOWED_EXT", []string{".sh", ".py", ".go", ".js", ".ts"}),
+		AgentMaxLoops:         agentMaxLoops,
+		AgentSleepSec:         agentSleepSec,
+		Profile:               activeProfile,
+		Profiles:              profiles,
+	}
+}
+
+func envCSV(key string, fallback []string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		v := strings.ToLower(strings.TrimSpace(part))
+		if v == "" {
+			continue
+		}
+		if !strings.HasPrefix(v, ".") {
+			v = "." + v
+		}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return fallback
+	}
+	return out
 }
 
 func envOr(key, fallback string) string {
