@@ -17,6 +17,7 @@ import tuiPkgGoRaw from '../../gollama/internal/tui/tui.go?raw';
 import tuiKeysGoRaw from '../../gollama/internal/tui/keys.go?raw';
 import tuiUnixGoRaw from '../../gollama/internal/tui/term_unix.go?raw';
 import tuiWinGoRaw from '../../gollama/internal/tui/term_windows.go?raw';
+import tuiEventLogGoRaw from '../../gollama/internal/tui/eventlog.go?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
   moduleName: 'github.com/usuario/gollama',
@@ -1242,6 +1243,12 @@ export function generateGoProject(
       language: 'go',
       description: 'Control de consola VT y ratón SGR usando kernel32.dll sin dependencias para Windows.',
       content: tuiWinGoRaw,
+    },
+    {
+      path: 'internal/tui/eventlog.go',
+      language: 'go',
+      description: 'Registro persistente de eventos (data/events.log) con búfer en memoria para el panel /log.',
+      content: tuiEventLogGoRaw,
     },
   ];
 
