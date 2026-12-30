@@ -258,9 +258,11 @@ type app struct {
 	compactPrompted    bool // evitar avisos repetidos seguidos
 	pendingAutoCompact bool // disparar compactación justo al terminar el turno activo
 	currentSessionID   string
-	sandboxFiles     []sandbox.ScriptInfo
-	selectedScript   string
-	health           portHealth
+	sandboxFiles       []sandbox.ScriptInfo
+	selectedScript     string
+	sandboxEnvMode     bool
+	improvePromptMode  bool
+	health             portHealth
 	evLog            *eventLogger
 
 	busy        bool
@@ -328,8 +330,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		a.addLog(msgWarn, fmt.Sprintf("No se pudo inicializar data/current_plan.json: %v", planErr))
 	}
 
-	// Detectar n_ctx real de M1 y M2 por separado (nomic-embed-text no comparte CTX de chat) y salud de los 3 puertos.
-	go a.detectAllContextSizesAsync()
+	// checkPortsAsync comprueba salud de M1/M2/Embed y detecta n_ctx independiente de M1 y M2 (sin duplicar logs).
 	a.checkPortsAsync()
 
 	// Hilo dedicado para lectura de teclado y ratón (no bloquea el renderizado).
@@ -753,6 +754,10 @@ func (a *app) handleInput(ev inputEvent) {
 			if len(a.cmdHistory) > 100 {
 				a.cmdHistory = a.cmdHistory[len(a.cmdHistory)-100:]
 			}
+			if a.panel == panelSandbox && a.improvePromptMode && a.selectedScript != "" && !strings.HasPrefix(line, "/") {
+				a.startSandboxReviewOrImprove(a.selectedScript, true, line)
+				return
+			}
 			a.handleSubmit(line)
 		}
 	case keyRune:
@@ -958,6 +963,52 @@ func (a *app) executeAction(action string) {
 		}
 	case "sandbox_refresh":
 		a.refreshSandboxScripts()
+	case "sandbox_mode_files":
+		a.sandboxEnvMode = false
+		a.improvePromptMode = false
+		a.refreshSandboxScripts()
+	case "sandbox_mode_env":
+		a.sandboxEnvMode = true
+		a.improvePromptMode = false
+	case "env_py_venv":
+		a.startSandboxEnvAction("py", "venv", "")
+	case "env_py_list":
+		a.startSandboxEnvAction("py", "list", "")
+	case "env_py_freeze":
+		a.startSandboxEnvAction("py", "freeze", "")
+	case "env_py_install_input":
+		pkg := strings.TrimSpace(string(a.inputRunes))
+		if pkg == "" {
+			a.addLog(msgWarn, "Escribe el paquete Python en la barra inferior (ej: colorama) y pulsa [pip install texto], o usa /sandbox py install <pkg>.")
+			a.panel = panelNone
+			return
+		}
+		a.inputRunes = nil
+		a.cursor = 0
+		a.startSandboxEnvAction("py", "install", pkg)
+	case "env_go_init":
+		mod := strings.TrimSpace(string(a.inputRunes))
+		a.inputRunes = nil
+		a.cursor = 0
+		a.startSandboxEnvAction("go", "init", mod)
+	case "env_go_get_input":
+		pkg := strings.TrimSpace(string(a.inputRunes))
+		if pkg == "" {
+			a.addLog(msgWarn, "Escribe el módulo Go en la barra inferior (ej: github.com/fatih/color) y pulsa [go get texto], o usa /sandbox go get <mod>.")
+			a.panel = panelNone
+			return
+		}
+		a.inputRunes = nil
+		a.cursor = 0
+		a.startSandboxEnvAction("go", "get", pkg)
+	case "env_go_tidy":
+		a.startSandboxEnvAction("go", "tidy", "")
+	case "env_go_vet":
+		a.startSandboxEnvAction("go", "vet", "")
+	case "env_go_test":
+		a.startSandboxEnvAction("go", "test", "")
+	case "env_go_build":
+		a.startSandboxEnvAction("go", "build", "")
 	case "toggle_sessions":
 		a.panelScroll = 0
 		if a.panel == panelSessions {
@@ -1072,9 +1123,40 @@ func (a *app) executeAction(action string) {
 			a.panel = panelNone
 			a.startExecutionLoop(script)
 		case strings.HasPrefix(action, "sb_review:"):
-			a.startSandboxReviewOrImprove(strings.TrimPrefix(action, "sb_review:"), false)
+			instr := strings.TrimSpace(string(a.inputRunes))
+			if instr != "" {
+				a.inputRunes = nil
+				a.cursor = 0
+			}
+			a.startSandboxReviewOrImprove(strings.TrimPrefix(action, "sb_review:"), false, instr)
 		case strings.HasPrefix(action, "sb_improve:"):
-			a.startSandboxReviewOrImprove(strings.TrimPrefix(action, "sb_improve:"), true)
+			target := strings.TrimPrefix(action, "sb_improve:")
+			a.selectedScript = target
+			instr := strings.TrimSpace(string(a.inputRunes))
+			if instr != "" {
+				a.inputRunes = nil
+				a.cursor = 0
+				a.startSandboxReviewOrImprove(target, true, instr)
+				return
+			}
+			a.improvePromptMode = true
+			a.sandboxEnvMode = false
+		case strings.HasPrefix(action, "imp_preset:"):
+			preset := strings.TrimPrefix(action, "imp_preset:")
+			instr := ""
+			switch preset {
+			case "errors":
+				instr = "Añade validación estricta de entradas, manejo claro de errores y evita fallos en casos borde."
+			case "cli":
+				instr = "Añade un menú interactivo en consola limpio con bucle para repetir operaciones y opción de salir."
+			case "tests":
+				instr = "Añade una función de autopruebas básicas que valide casos normales y de error sin romper el flujo principal."
+			case "opt":
+				instr = "Modulariza en funciones claras, elimina código duplicado y mejora legibilidad y rendimiento."
+			case "libs":
+				instr = "Si mejora realmente el script, propón e importa la librería estándar o externa más adecuada (indicando la línea LIBRERIAS: py:paquete o go:modulo)."
+			}
+			a.startSandboxReviewOrImprove(a.selectedScript, true, instr)
 		case strings.HasPrefix(action, "sb_view:"):
 			a.handleSandboxView(strings.TrimPrefix(action, "sb_view:"))
 		case strings.HasPrefix(action, "sb_undo:"):
@@ -1310,18 +1392,63 @@ func (a *app) handleSubmit(prompt string) {
 
 	case prompt == "/sandbox" || prompt == "/sandbox ver":
 		a.refreshSandboxScripts()
+		a.sandboxEnvMode = false
+		a.improvePromptMode = false
 		a.panelScroll = 0
 		a.panel = panelSandbox
 		return
 
+	case prompt == "/sandbox env" || prompt == "/sandbox entorno":
+		a.sandboxEnvMode = true
+		a.improvePromptMode = false
+		a.panelScroll = 0
+		a.panel = panelSandbox
+		return
+
+	case strings.HasPrefix(prompt, "/sandbox py "):
+		parts := strings.Fields(strings.TrimPrefix(prompt, "/sandbox py "))
+		if len(parts) == 0 {
+			a.addLog(msgWarn, "Uso: /sandbox py venv | install <pkg> | list | freeze")
+			return
+		}
+		op := strings.ToLower(parts[0])
+		arg := ""
+		if len(parts) > 1 {
+			arg = parts[1]
+		}
+		if op == "install" && arg == "" {
+			a.addLog(msgWarn, "Uso: /sandbox py install <paquete>  Ej: /sandbox py install colorama")
+			return
+		}
+		a.startSandboxEnvAction("py", op, arg)
+		return
+
+	case strings.HasPrefix(prompt, "/sandbox go "):
+		parts := strings.Fields(strings.TrimPrefix(prompt, "/sandbox go "))
+		if len(parts) == 0 {
+			a.addLog(msgWarn, "Uso: /sandbox go init [modulo] | get <modulo> | tidy | vet | test | build")
+			return
+		}
+		op := strings.ToLower(parts[0])
+		arg := ""
+		if len(parts) > 1 {
+			arg = parts[1]
+		}
+		if op == "get" && arg == "" {
+			a.addLog(msgWarn, "Uso: /sandbox go get <modulo>  Ej: /sandbox go get github.com/fatih/color")
+			return
+		}
+		a.startSandboxEnvAction("go", op, arg)
+		return
+
 	case strings.HasPrefix(prompt, "/sandbox revisar "):
-		target := strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox revisar "))
-		a.startSandboxReviewOrImprove(target, false)
+		target, instr := parsePathAndInstruction(strings.TrimPrefix(prompt, "/sandbox revisar "))
+		a.startSandboxReviewOrImprove(target, false, instr)
 		return
 
 	case strings.HasPrefix(prompt, "/sandbox mejorar "):
-		target := strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox mejorar "))
-		a.startSandboxReviewOrImprove(target, true)
+		target, instr := parsePathAndInstruction(strings.TrimPrefix(prompt, "/sandbox mejorar "))
+		a.startSandboxReviewOrImprove(target, true, instr)
 		return
 
 	case strings.HasPrefix(prompt, "/sandbox deshacer "):
@@ -2905,7 +3032,9 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgWhite, "/compactar -> resumir turnos viejos  |  Ej: /compactar"},
 			{ansiFgWhite, "/sesiones -> guardar/reanudar chats  |  Ej: /sesiones"},
 			{ansiFgWhite, "/ajustes -> temp, maxtok, prompts clic  |  Ej: /ajustes"},
-			{ansiFgWhite, "/sandbox ver | revisar | mejorar | deshacer  |  Ej: /sandbox mejorar app.py"},
+			{ansiFgWhite, "/sandbox mejorar <arch> [orden]  |  Ej: /sandbox mejorar calc.py agrega menú"},
+			{ansiFgWhite, "/sandbox env | py venv | py install <pkg>  |  Ej: /sandbox py install colorama"},
+			{ansiFgWhite, "/sandbox go init | go get <mod> | go tidy|vet|test|build  |  Ej: /sandbox go vet"},
 			{ansiFgWhite, "/log | /log limpiar -> ver eventos  |  Ej: /log"},
 			{ansiFgWhite, "/exportar -> guarda chat+log y copia  |  Ej: /exportar"},
 			{ansiFgWhite, "/perfil <modo> -> charla/programador/agente  |  Ej: /perfil programador"},

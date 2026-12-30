@@ -366,7 +366,7 @@ func RunScript(ctx context.Context, opts RunOptions) Result {
 		maxChars = 4000
 	}
 
-	bin, cmdArgs, err := buildCommand(resolvedScript, opts.Args)
+	bin, cmdArgs, err := buildCommand(safeRoot, resolvedScript, opts.Args)
 	if err != nil {
 		return Result{Script: resolvedScript, ExitCode: -1, Err: err}
 	}
@@ -419,7 +419,7 @@ func RunScript(ctx context.Context, opts RunOptions) Result {
 	}
 }
 
-func buildCommand(script string, extraArgs []string) (string, []string, error) {
+func buildCommand(safeRoot, script string, extraArgs []string) (string, []string, error) {
 	ext := strings.ToLower(filepath.Ext(script))
 	switch ext {
 	case ".sh":
@@ -429,7 +429,7 @@ func buildCommand(script string, extraArgs []string) (string, []string, error) {
 		}
 		return bin, append([]string{script}, extraArgs...), nil
 	case ".py":
-		bin := findFirst("python3", "python")
+		bin := FindPythonBin(safeRoot)
 		if bin == "" {
 			return "", nil, errors.New("no se encontró python3 ni python en el sistema")
 		}

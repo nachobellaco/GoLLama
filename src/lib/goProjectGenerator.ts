@@ -9,6 +9,7 @@ import envExampleRaw from '../../gollama/.env.example?raw';
 import readmeRaw from '../../gollama/README.md?raw';
 import websearchGoRaw from '../../gollama/internal/websearch/search.go?raw';
 import sandboxGoRaw from '../../gollama/internal/sandbox/runner.go?raw';
+import sandboxEnvGoRaw from '../../gollama/internal/sandbox/env.go?raw';
 import plannerGoRaw from '../../gollama/internal/planner/plan.go?raw';
 import tuiPkgGoRaw from '../../gollama/internal/tui/tui.go?raw';
 import tuiKeysGoRaw from '../../gollama/internal/tui/keys.go?raw';
@@ -1179,6 +1180,12 @@ export function generateGoProject(
       language: 'go',
       description: 'Ejecutor seguro (sandbox) de scripts con validación de ruta, extensiones permitidas, timeout y límite de salida.',
       content: sandboxGoRaw,
+    },
+    {
+      path: 'internal/sandbox/env.go',
+      language: 'go',
+      description: 'Gestión segura de entornos Python (.venv/pip) y Go (go.mod/go get/tidy/vet/test/build) con validación y detección de librerías faltantes.',
+      content: sandboxEnvGoRaw,
     },
     {
       path: 'internal/planner/plan.go',

@@ -323,13 +323,15 @@ func (a *app) runQuickPrompt(kind string) {
 			a.addLog(msgWarn, "No hay scripts en "+a.cfg.SandboxDir+" para revisar.")
 			return
 		}
-		a.startSandboxReviewOrImprove(a.selectedScript, false)
+		a.startSandboxReviewOrImprove(a.selectedScript, false, "")
 	case "improve":
 		a.refreshSandboxScripts()
 		if a.selectedScript == "" {
 			a.addLog(msgWarn, "No hay scripts en "+a.cfg.SandboxDir+" para mejorar.")
 			return
 		}
-		a.startSandboxReviewOrImprove(a.selectedScript, true)
+		a.improvePromptMode = true
+		a.sandboxEnvMode = false
+		a.panel = panelSandbox
 	}
 }
