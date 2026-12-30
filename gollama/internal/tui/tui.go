@@ -1,0 +1,2440 @@
+package tui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/usuario/gollama/internal/cli"
+	"github.com/usuario/gollama/internal/config"
+	"github.com/usuario/gollama/internal/llama"
+	"github.com/usuario/gollama/internal/memory"
+	"github.com/usuario/gollama/internal/planner"
+	"github.com/usuario/gollama/internal/sandbox"
+	"github.com/usuario/gollama/internal/websearch"
+)
+
+const (
+	// Paleta ANSI sobria y legible tanto en Linux como en Windows Terminal.
+	ansiReset    = "\x1b[0m"
+	ansiBold     = "\x1b[1m"
+	ansiDim      = "\x1b[2m"
+	ansiFgWhite  = "\x1b[97m"
+	ansiFgMuted  = "\x1b[38;5;245m"
+	ansiFgCyan   = "\x1b[38;5;81m"
+	ansiFgGreen  = "\x1b[38;5;114m"
+	ansiFgYellow = "\x1b[38;5;221m"
+	ansiFgRed    = "\x1b[38;5;203m"
+	ansiFgBlue   = "\x1b[38;5;111m"
+	ansiBgHeader = "\x1b[48;5;236m"
+	ansiBgBtn    = "\x1b[48;5;238m"
+	ansiBgBtnAct = "\x1b[48;5;25m"
+	ansiBgBtnYes = "\x1b[48;5;28m"
+	ansiBgBtnNo  = "\x1b[48;5;88m"
+	ansiBgPanel  = "\x1b[48;5;235m"
+	ansiBgInput  = "\x1b[48;5;234m"
+	ansiClearEOL = "\x1b[K"
+)
+
+type msgKind int
+
+const (
+	msgSystem msgKind = iota
+	msgUser
+	msgAssistant
+	msgOK
+	msgWarn
+	msgError
+)
+
+type chatLine struct {
+	kind   msgKind
+	prefix string
+	text   string
+}
+
+type overlayKind int
+
+const (
+	panelNone overlayKind = iota
+	panelTools
+	panelPlan
+	panelMemory
+	panelHelp
+)
+
+type btnRect struct {
+	x1     int // 1-indexed inclusive
+	x2     int // 1-indexed inclusive
+	y      int // 1-indexed row
+	action string
+}
+
+type confirmRequest struct {
+	title   string
+	summary string
+	yesText string
+	noText  string
+	replyCh chan bool
+}
+
+type saveErrorArgs struct {
+	Context  string   `json:"contexto"`
+	Error    string   `json:"error"`
+	Solution string   `json:"solucion"`
+	Tags     []string `json:"etiquetas"`
+}
+
+type searchErrorArgs struct {
+	Query string `json:"consulta"`
+}
+
+type searchWebArgs struct {
+	Query      string `json:"consulta"`
+	MaxResults int    `json:"max_resultados"`
+}
+
+type fetchWebArgs struct {
+	URL string `json:"url"`
+}
+
+type uiEventKind int
+
+const (
+	evLog uiEventKind = iota
+	evStartStream
+	evDelta
+	evEndStream
+	evStatus
+	evConfirm
+	evDone
+	evReloadPlan
+	evSetHistory
+)
+
+type uiEvent struct {
+	kind    uiEventKind
+	msgKind msgKind
+	prefix  string
+	text    string
+	confirm *confirmRequest
+	status  string
+	history []llama.Message
+	err     error
+}
+
+type embedAdapter struct {
+	client *llama.Client
+	model  string
+}
+
+func (e *embedAdapter) Embed(ctx context.Context, texts []string) ([][]float64, error) {
+	embedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return e.client.Embed(embedCtx, e.model, texts)
+}
+
+type modelRouter struct {
+	primary *llama.Client
+	code    *llama.Client
+	embed   *llama.Client
+	custom  map[string]*llama.Client
+}
+
+func newModelRouter(cfg *config.Config, initialPrimary *llama.Client) *modelRouter {
+	r := &modelRouter{
+		primary: initialPrimary,
+		custom:  make(map[string]*llama.Client),
+	}
+	r.refresh(cfg)
+	return r
+}
+
+func (r *modelRouter) refresh(cfg *config.Config) {
+	r.primary = llama.NewClient(cfg.LlamaURL, cfg.APIKey)
+	r.code = llama.NewClient(cfg.LlamaCodeURL, cfg.APIKey)
+	r.embed = llama.NewClient(cfg.EmbedURL, cfg.APIKey)
+	r.custom = make(map[string]*llama.Client)
+	for name, p := range cfg.Profiles {
+		if strings.TrimSpace(p.URL) != "" {
+			r.custom[name] = llama.NewClient(p.URL, cfg.APIKey)
+		}
+	}
+}
+
+func (r *modelRouter) embedder(cfg *config.Config) memory.Embedder {
+	if !cfg.EmbedEnabled || strings.TrimSpace(cfg.EmbedURL) == "" || r.embed == nil {
+		return nil
+	}
+	return &embedAdapter{client: r.embed, model: cfg.EmbedModel}
+}
+
+func (r *modelRouter) forRole(ctx context.Context, cfg *config.Config, role string, logFn func(msgKind, string)) (*llama.Client, string) {
+	targetURL := cfg.ResolveProfileURL(role)
+	if targetURL == r.primary.BaseURL() {
+		return r.primary, targetURL
+	}
+
+	var candidate *llama.Client
+	if c, ok := r.custom[role]; ok && c.BaseURL() == targetURL {
+		candidate = c
+	} else if r.code != nil && r.code.BaseURL() == targetURL {
+		candidate = r.code
+	} else {
+		candidate = llama.NewClient(targetURL, cfg.APIKey)
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	err := candidate.Health(pingCtx)
+	cancel()
+	if err != nil {
+		if logFn != nil {
+			logFn(msgWarn, fmt.Sprintf("Multi-modelo: %s no responde; usando respaldo %s", targetURL, r.primary.BaseURL()))
+		}
+		return r.primary, r.primary.BaseURL()
+	}
+	return candidate, targetURL
+}
+
+type app struct {
+	ctx       context.Context
+	cfg       *config.Config
+	router    *modelRouter
+	mem       *memory.Store
+	planStore *planner.Store
+
+	width       int
+	height      int
+	messages    []chatLine
+	history     []llama.Message
+	inputRunes  []rune
+	cursor      int
+	cmdHistory  []string
+	cmdHistIdx  int
+	scrollLines int // líneas desde el final (0 = pegado abajo)
+	panel       overlayKind
+	cachedPlan  *planner.Plan
+
+	busy        bool
+	busyStatus  string
+	taskCancel  context.CancelFunc
+	pendingConf *confirmRequest
+
+	buttons  []btnRect
+	uiCh     chan uiEvent
+	inputCh  chan inputEvent
+	quitting bool
+}
+
+// Run inicia la interfaz TUI ligera en Go puro (Linux y Windows, con botones clicables y atajos F1-F10).
+// Si no hay terminal interactiva (stdin/stdout redirigidos), cae automáticamente al modo CLI.
+func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *memory.Store) error {
+	if !isInteractiveTTY() {
+		return cli.Run(ctx, cfg, client, mem)
+	}
+
+	term, err := enterRawMode()
+	if err != nil {
+		fmt.Printf("No se pudo iniciar la TUI (%v); usando modo CLI.\n", err)
+		return cli.Run(ctx, cfg, client, mem)
+	}
+	defer term.restore()
+	defer func() {
+		if r := recover(); r != nil {
+			term.restore()
+			panic(r)
+		}
+	}()
+
+	planStore, planErr := planner.New(cfg.DataDir)
+	w, h := getTermSize()
+
+	a := &app{
+		ctx:        ctx,
+		cfg:        cfg,
+		router:     newModelRouter(cfg, client),
+		mem:        mem,
+		planStore:  planStore,
+		width:      w,
+		height:     h,
+		cmdHistIdx: -1,
+		uiCh:       make(chan uiEvent, 256),
+		inputCh:    make(chan inputEvent, 256),
+	}
+	a.reloadPlan()
+
+	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo · conectado a %s", cfg.LlamaURL))
+	a.addLog(msgSystem, "Usa los botones inferiores con el ratón o F1-F10. Escribe /ayuda para ver todos los comandos.")
+	if planErr != nil {
+		a.addLog(msgWarn, fmt.Sprintf("No se pudo inicializar data/current_plan.json: %v", planErr))
+	}
+
+	// Hilo dedicado para lectura de teclado y ratón (no bloquea el renderizado).
+	go a.readInputLoop()
+
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+
+	a.render()
+
+	for !a.quitting {
+		select {
+		case <-ctx.Done():
+			a.cancelActiveTask()
+			a.quitting = true
+
+		case ev := <-a.inputCh:
+			a.handleInput(ev)
+			a.render()
+
+		case uev := <-a.uiCh:
+			a.handleUIEvent(uev)
+			// Drenar ráfagas de tokens pendientes antes de redibujar para evitar parpadeo.
+		drain:
+			for {
+				select {
+				case next := <-a.uiCh:
+					a.handleUIEvent(next)
+				default:
+					break drain
+				}
+			}
+			a.render()
+
+		case <-ticker.C:
+			nw, nh := getTermSize()
+			if nw != a.width || nh != a.height {
+				a.width, a.height = nw, nh
+				a.render()
+			}
+		}
+	}
+
+	a.cancelActiveTask()
+	return nil
+}
+
+func (a *app) readInputLoop() {
+	buf := make([]byte, 4096)
+	var pending []byte
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			pending = append(pending, buf[:n]...)
+			events, rest := parseInputChunk(pending)
+			pending = append([]byte(nil), rest...)
+			for _, ev := range events {
+				select {
+				case a.inputCh <- ev:
+				case <-a.ctx.Done():
+					return
+				}
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				select {
+				case a.inputCh <- inputEvent{kind: keyCtrlC}:
+				default:
+				}
+			}
+			return
+		}
+	}
+}
+
+func (a *app) cancelActiveTask() {
+	if a.pendingConf != nil {
+		ch := a.pendingConf.replyCh
+		a.pendingConf = nil
+		select {
+		case ch <- false:
+		default:
+		}
+	}
+	if a.taskCancel != nil {
+		a.taskCancel()
+		a.taskCancel = nil
+	}
+}
+
+func (a *app) addLog(kind msgKind, text string) {
+	prefix := ""
+	switch kind {
+	case msgUser:
+		prefix = "Tú > "
+	case msgAssistant:
+		prefix = "IA > "
+	case msgOK:
+		prefix = "OK · "
+	case msgWarn:
+		prefix = "Aviso · "
+	case msgError:
+		prefix = "Error · "
+	case msgSystem:
+		prefix = "· "
+	}
+	a.messages = append(a.messages, chatLine{kind: kind, prefix: prefix, text: text})
+	if len(a.messages) > 500 {
+		a.messages = a.messages[len(a.messages)-500:]
+	}
+	if a.scrollLines > 0 {
+		// Mantener scroll quieto solo si el usuario subió manualmente.
+		return
+	}
+}
+
+func (a *app) appendStreamDelta(delta string) {
+	if len(a.messages) == 0 || a.messages[len(a.messages)-1].kind != msgAssistant {
+		a.messages = append(a.messages, chatLine{kind: msgAssistant, prefix: "IA > ", text: delta})
+		return
+	}
+	a.messages[len(a.messages)-1].text += delta
+}
+
+func (a *app) reloadPlan() {
+	if a.planStore == nil {
+		a.cachedPlan = nil
+		return
+	}
+	p, err := a.planStore.Load()
+	if err != nil {
+		a.cachedPlan = nil
+		return
+	}
+	a.cachedPlan = p
+}
+
+func (a *app) handleUIEvent(ev uiEvent) {
+	switch ev.kind {
+	case evLog:
+		if ev.prefix != "" {
+			a.messages = append(a.messages, chatLine{kind: ev.msgKind, prefix: ev.prefix, text: ev.text})
+			if len(a.messages) > 500 {
+				a.messages = a.messages[len(a.messages)-500:]
+			}
+		} else {
+			a.addLog(ev.msgKind, ev.text)
+		}
+	case evStartStream:
+		p := ev.prefix
+		if p == "" {
+			p = "IA > "
+		}
+		a.messages = append(a.messages, chatLine{kind: msgAssistant, prefix: p, text: ""})
+		a.scrollLines = 0
+	case evDelta:
+		a.appendStreamDelta(ev.text)
+		a.scrollLines = 0
+	case evEndStream:
+		if ev.text != "" {
+			a.addLog(msgSystem, ev.text)
+		}
+	case evStatus:
+		a.busyStatus = ev.status
+	case evConfirm:
+		a.panel = panelNone
+		a.pendingConf = ev.confirm
+		a.scrollLines = 0
+	case evSetHistory:
+		a.history = ev.history
+	case evReloadPlan:
+		a.reloadPlan()
+	case evDone:
+		a.busy = false
+		a.busyStatus = ""
+		a.taskCancel = nil
+		if ev.err != nil {
+			a.addLog(msgError, ev.err.Error())
+		}
+		a.reloadPlan()
+	}
+}
+
+func (a *app) emit(ev uiEvent) {
+	select {
+	case a.uiCh <- ev:
+	case <-a.ctx.Done():
+	}
+}
+
+func (a *app) emitLog(kind msgKind, text string) {
+	a.emit(uiEvent{kind: evLog, msgKind: kind, text: text})
+}
+
+func (a *app) handleInput(ev inputEvent) {
+	// Si hay una confirmación pendiente, aceptar teclas rápidas s/n/Enter/Esc o clic en sus botones.
+	if a.pendingConf != nil {
+		switch ev.kind {
+		case keyRune:
+			ch := strings.ToLower(string(ev.r))
+			if ch == "s" || ch == "y" {
+				a.resolveConfirm(true)
+				return
+			}
+			if ch == "n" {
+				a.resolveConfirm(false)
+				return
+			}
+		case keyEnter:
+			// Por seguridad, Enter por defecto cancela ([s/N]).
+			a.resolveConfirm(false)
+			return
+		case keyEscape:
+			a.resolveConfirm(false)
+			return
+		case keyMouseClick:
+			if a.handleConfirmMouseClick(ev.mouseX, ev.mouseY) {
+				return
+			}
+		case keyCtrlC:
+			a.resolveConfirm(false)
+			a.cancelActiveTask()
+			return
+		case keyMouseWheelUp:
+			a.scrollLines += 3
+			return
+		case keyMouseWheelDown:
+			a.scrollLines = max(0, a.scrollLines-3)
+			return
+		case keyF10:
+			a.resolveConfirm(false)
+			a.quitting = true
+			return
+		}
+		return
+	}
+
+	switch ev.kind {
+	case keyCtrlC:
+		if a.busy {
+			a.cancelActiveTask()
+			a.addLog(msgWarn, "Operación cancelada por Ctrl+C.")
+		} else {
+			a.quitting = true
+		}
+	case keyF1:
+		a.executeAction("cycle_profile")
+	case keyF2:
+		a.executeAction("toggle_multi")
+	case keyF3:
+		a.executeAction("toggle_tools")
+	case keyF4:
+		a.executeAction("toggle_sandbox")
+	case keyF5:
+		a.executeAction("toggle_plan")
+	case keyF6:
+		a.executeAction("run_plan")
+	case keyF7:
+		a.executeAction("toggle_memory")
+	case keyF8:
+		a.executeAction("toggle_help")
+	case keyF9:
+		a.executeAction("clear_chat")
+	case keyF10:
+		a.quitting = true
+	case keyEscape:
+		if a.panel != panelNone {
+			a.panel = panelNone
+		} else if a.busy {
+			a.cancelActiveTask()
+			a.addLog(msgWarn, "Operación cancelada.")
+		}
+	case keyMouseWheelUp:
+		a.scrollLines += 3
+	case keyMouseWheelDown:
+		a.scrollLines = max(0, a.scrollLines-3)
+	case keyPageUp:
+		a.scrollLines += max(4, a.height/2)
+	case keyPageDown:
+		a.scrollLines = max(0, a.scrollLines-max(4, a.height/2))
+	case keyMouseClick:
+		a.handleMouseClick(ev.mouseX, ev.mouseY)
+	case keyCtrlL:
+		a.executeAction("clear_chat")
+	case keyCtrlU:
+		a.inputRunes = nil
+		a.cursor = 0
+	case keyLeft:
+		if a.cursor > 0 {
+			a.cursor--
+		}
+	case keyRight:
+		if a.cursor < len(a.inputRunes) {
+			a.cursor++
+		}
+	case keyHome:
+		a.cursor = 0
+	case keyEnd:
+		a.cursor = len(a.inputRunes)
+	case keyUp:
+		a.historyPrev()
+	case keyDown:
+		a.historyNext()
+	case keyBackspace:
+		if a.cursor > 0 {
+			a.inputRunes = append(a.inputRunes[:a.cursor-1], a.inputRunes[a.cursor:]...)
+			a.cursor--
+		}
+	case keyDelete:
+		if a.cursor < len(a.inputRunes) {
+			a.inputRunes = append(a.inputRunes[:a.cursor], a.inputRunes[a.cursor+1:]...)
+		}
+	case keyEnter:
+		line := strings.TrimSpace(string(a.inputRunes))
+		a.inputRunes = nil
+		a.cursor = 0
+		a.cmdHistIdx = -1
+		if line != "" {
+			a.cmdHistory = append(a.cmdHistory, line)
+			if len(a.cmdHistory) > 100 {
+				a.cmdHistory = a.cmdHistory[len(a.cmdHistory)-100:]
+			}
+			a.handleSubmit(line)
+		}
+	case keyRune:
+		// Atajos rápidos cuando el panel de herramientas está abierto y el input está vacío.
+		if a.panel == panelTools && len(a.inputRunes) == 0 {
+			switch ev.r {
+			case '1', '2', '3', '4':
+				a.toggleToolByIndex(string(ev.r))
+				return
+			case 't', 'T':
+				a.cfg.SetAllTools(true)
+				a.addLog(msgOK, "Todas las herramientas activadas.")
+				return
+			case 'n', 'N':
+				a.cfg.SetAllTools(false)
+				a.addLog(msgOK, "Todas las herramientas desactivadas (máximo ahorro de tokens).")
+				return
+			}
+		}
+		a.inputRunes = append(a.inputRunes[:a.cursor], append([]rune{ev.r}, a.inputRunes[a.cursor:]...)...)
+		a.cursor++
+	}
+}
+
+func (a *app) resolveConfirm(yes bool) {
+	if a.pendingConf == nil {
+		return
+	}
+	ch := a.pendingConf.replyCh
+	a.pendingConf = nil
+	select {
+	case ch <- yes:
+	default:
+	}
+}
+
+func (a *app) handleMouseClick(x, y int) bool {
+	for _, b := range a.buttons {
+		if y == b.y && x >= b.x1 && x <= b.x2 {
+			a.executeAction(b.action)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) handleConfirmMouseClick(x, y int) bool {
+	for _, b := range a.buttons {
+		if y == b.y && x >= b.x1 && x <= b.x2 {
+			if b.action == "confirm_yes" || b.action == "confirm_no" || b.action == "quit" {
+				a.executeAction(b.action)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *app) executeAction(action string) {
+	switch action {
+	case "confirm_yes":
+		a.resolveConfirm(true)
+	case "confirm_no":
+		a.resolveConfirm(false)
+	case "cycle_profile":
+		next := "charla"
+		switch a.cfg.ActiveProfile().Name {
+		case "charla":
+			next = "programador"
+		case "programador":
+			next = "agente"
+		case "agente":
+			next = "charla"
+		}
+		a.cfg.SetProfile(next)
+		a.addLog(msgOK, fmt.Sprintf("Perfil cambiado a %s (%s)", a.cfg.ActiveProfile().Label, a.cfg.ResolveProfileURL(next)))
+	case "toggle_multi":
+		a.cfg.MultiModelEnabled = !a.cfg.MultiModelEnabled
+		state := "OFF (todo usa LLAMA_URL)"
+		if a.cfg.MultiModelEnabled {
+			state = fmt.Sprintf("ON (programador -> %s)", a.cfg.LlamaCodeURL)
+		}
+		a.addLog(msgOK, "Multi-modelo: "+state)
+		a.checkPortsAsync()
+	case "toggle_tools":
+		if a.panel == panelTools {
+			a.panel = panelNone
+		} else {
+			a.panel = panelTools
+		}
+	case "tool_1":
+		a.toggleToolByIndex("1")
+	case "tool_2":
+		a.toggleToolByIndex("2")
+	case "tool_3":
+		a.toggleToolByIndex("3")
+	case "tool_4":
+		a.toggleToolByIndex("4")
+	case "tools_all_on":
+		a.cfg.SetAllTools(true)
+		a.addLog(msgOK, "Todas las herramientas activadas.")
+	case "tools_all_off":
+		a.cfg.SetAllTools(false)
+		a.addLog(msgOK, "Todas las herramientas desactivadas.")
+	case "toggle_sandbox":
+		if a.cfg.SandboxEnabled {
+			a.cfg.SandboxEnabled = false
+			a.addLog(msgOK, "Sandbox DESACTIVADO.")
+		} else {
+			resolved, err := sandbox.ResolveSafeRoot(a.cfg.SandboxDir)
+			if err != nil {
+				a.addLog(msgError, fmt.Sprintf("No se pudo activar sandbox: %v", err))
+				return
+			}
+			a.cfg.SandboxDir = resolved
+			a.cfg.SandboxEnabled = true
+			a.addLog(msgOK, fmt.Sprintf("Sandbox ACTIVADO en %s", resolved))
+		}
+	case "toggle_plan":
+		a.reloadPlan()
+		if a.panel == panelPlan {
+			a.panel = panelNone
+		} else {
+			a.panel = panelPlan
+		}
+	case "run_plan":
+		if a.busy {
+			a.addLog(msgWarn, "Ya hay una tarea en ejecución. Pulsa Ctrl+C para detenerla.")
+			return
+		}
+		a.panel = panelNone
+		a.startExecutionLoop("")
+	case "toggle_memory":
+		if a.panel == panelMemory {
+			a.panel = panelNone
+		} else {
+			a.panel = panelMemory
+		}
+	case "toggle_help":
+		if a.panel == panelHelp {
+			a.panel = panelNone
+		} else {
+			a.panel = panelHelp
+		}
+	case "close_panel":
+		a.panel = panelNone
+	case "clear_chat":
+		a.history = nil
+		a.messages = nil
+		a.scrollLines = 0
+		a.addLog(msgSystem, "Vista y conversación reiniciadas (memoria, plan y perfil intactos).")
+	case "quit":
+		a.quitting = true
+	}
+}
+
+func (a *app) toggleToolByIndex(idx string) {
+	p := a.cfg.ActiveProfile()
+	var current bool
+	switch idx {
+	case "1":
+		current = p.Tools.SaveError
+	case "2":
+		current = p.Tools.SearchMemory
+	case "3":
+		current = p.Tools.WebSearch
+	case "4":
+		current = p.Tools.FetchURL
+	default:
+		return
+	}
+	a.cfg.SetTool(idx, !current)
+}
+
+func (a *app) historyPrev() {
+	if len(a.cmdHistory) == 0 {
+		return
+	}
+	if a.cmdHistIdx == -1 {
+		a.cmdHistIdx = len(a.cmdHistory) - 1
+	} else if a.cmdHistIdx > 0 {
+		a.cmdHistIdx--
+	}
+	a.inputRunes = []rune(a.cmdHistory[a.cmdHistIdx])
+	a.cursor = len(a.inputRunes)
+}
+
+func (a *app) historyNext() {
+	if a.cmdHistIdx == -1 {
+		return
+	}
+	if a.cmdHistIdx < len(a.cmdHistory)-1 {
+		a.cmdHistIdx++
+		a.inputRunes = []rune(a.cmdHistory[a.cmdHistIdx])
+	} else {
+		a.cmdHistIdx = -1
+		a.inputRunes = nil
+	}
+	a.cursor = len(a.inputRunes)
+}
+
+func (a *app) handleSubmit(prompt string) {
+	switch {
+	case prompt == "/salir" || prompt == "/exit" || prompt == "/quit":
+		a.quitting = true
+		return
+
+	case prompt == "/ayuda" || prompt == "/help" || prompt == "/comandos" || prompt == "/?":
+		a.panel = panelHelp
+		return
+
+	case prompt == "/herramientas" || prompt == "/tools":
+		a.panel = panelTools
+		return
+
+	case strings.HasPrefix(prompt, "/herramientas ") || strings.HasPrefix(prompt, "/tools "):
+		rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/herramientas "), "/tools "))
+		a.handleToolsCommand(rest)
+		return
+
+	case prompt == "/reset":
+		a.history = nil
+		a.addLog(msgOK, "Historial reiniciado (la memoria, el plan y el perfil se mantienen).")
+		return
+
+	case prompt == "/restablecer":
+		a.cfg.ResetToCharlaDefaults()
+		a.history = nil
+		a.addLog(msgOK, "Ajustes restablecidos a los valores iniciales de modo charla.")
+		return
+
+	case prompt == "/recargar":
+		if err := a.cfg.Reload(); err != nil {
+			a.addLog(msgError, fmt.Sprintf("Error recargando %s: %v", a.cfg.EnvFile, err))
+			return
+		}
+		a.router.refresh(a.cfg)
+		a.addLog(msgOK, fmt.Sprintf("Configuración recargada desde %s (perfil: %s).", a.cfg.EnvFile, a.cfg.ActiveProfile().Label))
+		a.checkPortsAsync()
+		return
+
+	case prompt == "/modelos" || prompt == "/multi":
+		a.checkPortsAsync()
+		return
+
+	case strings.HasPrefix(prompt, "/modelos ") || strings.HasPrefix(prompt, "/multi "):
+		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/modelos "), "/multi ")))
+		switch arg {
+		case "on", "si", "sí", "true", "1", "activar":
+			a.cfg.MultiModelEnabled = true
+			a.addLog(msgOK, "Interruptor multi-modelo: ACTIVADO.")
+		case "off", "no", "false", "0", "desactivar":
+			a.cfg.MultiModelEnabled = false
+			a.addLog(msgOK, "Interruptor multi-modelo: DESACTIVADO (todo usa LLAMA_URL).")
+		case "embed on", "embeddings on":
+			a.cfg.EmbedEnabled = true
+			a.addLog(msgOK, "nomic-embed-text: ACTIVADO.")
+		case "embed off", "embeddings off":
+			a.cfg.EmbedEnabled = false
+			a.addLog(msgOK, "nomic-embed-text: DESACTIVADO (búsqueda por palabras).")
+		default:
+			a.addLog(msgWarn, "Uso: /modelos | /modelos on | /modelos off | /modelos embed on | /modelos embed off")
+			return
+		}
+		a.checkPortsAsync()
+		return
+
+	case prompt == "/sandbox":
+		a.showSandboxStatus()
+		return
+
+	case strings.HasPrefix(prompt, "/sandbox "):
+		a.handleSandboxCommand(strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox ")))
+		return
+
+	case prompt == "/plan":
+		a.reloadPlan()
+		a.panel = panelPlan
+		return
+
+	case prompt == "/plan limpiar" || prompt == "/plan clear" || prompt == "/plan borrar":
+		if a.planStore != nil {
+			_ = a.planStore.Clear()
+		}
+		a.cachedPlan = nil
+		a.addLog(msgOK, "Plan actual eliminado.")
+		return
+
+	case strings.HasPrefix(prompt, "/plan "):
+		if a.busy {
+			a.addLog(msgWarn, "Espera a que termine la tarea actual o pulsa Ctrl+C.")
+			return
+		}
+		goal := strings.TrimSpace(strings.TrimPrefix(prompt, "/plan "))
+		a.panel = panelNone
+		a.startPlanCreation(goal)
+		return
+
+	case prompt == "/ejecutar" || strings.HasPrefix(prompt, "/ejecutar "):
+		if a.busy {
+			a.addLog(msgWarn, "Ya hay una ejecución en curso. Pulsa Ctrl+C para cancelarla.")
+			return
+		}
+		rawArgs := strings.TrimSpace(strings.TrimPrefix(prompt, "/ejecutar"))
+		a.panel = panelNone
+		a.startExecutionLoop(rawArgs)
+		return
+
+	case prompt == "/perfil":
+		a.addLog(msgSystem, a.profileSummaryLine())
+		return
+
+	case strings.HasPrefix(prompt, "/perfil "):
+		target := strings.TrimSpace(strings.TrimPrefix(prompt, "/perfil "))
+		if !a.cfg.SetProfile(target) {
+			a.addLog(msgWarn, "Perfil no válido. Usa: charla, programador o agente.")
+			return
+		}
+		a.addLog(msgOK, fmt.Sprintf("Perfil cambiado a %s. %s", a.cfg.ActiveProfile().Label, a.profileSummaryLine()))
+		return
+
+	case prompt == "/models":
+		a.listModelsAsync()
+		return
+
+	case prompt == "/memoria":
+		a.panel = panelMemory
+		return
+
+	case strings.HasPrefix(prompt, "/olvidar "):
+		id := strings.TrimSpace(strings.TrimPrefix(prompt, "/olvidar "))
+		if a.mem.Delete(id) {
+			a.addLog(msgOK, fmt.Sprintf("Regla %s eliminada.", id))
+		} else {
+			a.addLog(msgWarn, fmt.Sprintf("No se encontró la regla %s.", id))
+		}
+		return
+
+	case strings.HasPrefix(prompt, "/guardar "):
+		note := strings.TrimSpace(strings.TrimPrefix(prompt, "/guardar "))
+		if note == "" {
+			a.addLog(msgWarn, "Uso: /guardar <nota o regla>")
+			return
+		}
+		a.startManualNoteSave(note)
+		return
+
+	case prompt == "/guardar":
+		a.addLog(msgWarn, "Uso en TUI: /guardar <nota> (pide confirmación con botones [S: Guardar] / [N: Cancelar]).")
+		return
+
+	case prompt == "/archivo" || prompt == "/leer" || prompt == "/file" || prompt == "/resumir" || prompt == "/resume":
+		a.addLog(msgSystem, "Uso: /archivo <ruta> [orden]  (alias: /leer, /file, /resumir, /resume)")
+		return
+	}
+
+	if a.busy {
+		a.addLog(msgWarn, "El modelo está respondiendo. Espera un momento o pulsa Ctrl+C.")
+		return
+	}
+
+	a.panel = panelNone
+	a.scrollLines = 0
+	a.addLog(msgUser, prompt)
+	a.startChatTurn(prompt)
+}
+
+func (a *app) profileSummaryLine() string {
+	p := a.cfg.ActiveProfile()
+	model := p.Model
+	if model == "" {
+		model = "por defecto"
+	}
+	activeTools := llama.ToolsFromNames(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL)
+	tokEst := llama.EstimateToolTokens(activeTools)
+	return fmt.Sprintf("Perfil %s | modelo: %s | temp %.2f | max_tokens %d | herram %d/4 (~%d tok)",
+		p.Label, model, p.Temperature, p.MaxTokens, p.ActiveToolsCount(), tokEst)
+}
+
+func (a *app) handleToolsCommand(rest string) {
+	parts := strings.Fields(strings.ToLower(rest))
+	if len(parts) < 2 || (parts[0] != "on" && parts[0] != "off") {
+		a.addLog(msgWarn, "Uso: /herramientas | /herramientas on <1-4|nombre|todas> | /herramientas off <1-4|nombre|todas>")
+		return
+	}
+	enable := parts[0] == "on"
+	target := parts[1]
+	if target == "todas" || target == "all" {
+		a.cfg.SetAllTools(enable)
+	} else if !a.cfg.SetTool(target, enable) {
+		a.addLog(msgWarn, "Herramienta no válida. Usa 1-4, guardar_error, buscar_errores, buscar_web, leer_pagina o todas.")
+		return
+	}
+	a.panel = panelTools
+}
+
+func (a *app) showSandboxStatus() {
+	state := "OFF"
+	if a.cfg.SandboxEnabled {
+		state = "ON"
+	}
+	dirDisplay := a.cfg.SandboxDir
+	if resolved, err := sandbox.ResolveSafeRoot(a.cfg.SandboxDir); err == nil {
+		dirDisplay = resolved
+	}
+	a.addLog(msgSystem, fmt.Sprintf("Sandbox [%s] · carpeta: %s · ext: %s · timeout %ds · máx %d bucles · sleep %ds",
+		state, dirDisplay, strings.Join(a.cfg.SandboxAllowedExt, ","), a.cfg.SandboxTimeoutSec, a.cfg.AgentMaxLoops, a.cfg.AgentSleepSec))
+}
+
+func (a *app) handleSandboxCommand(arg string) {
+	lower := strings.ToLower(strings.TrimSpace(arg))
+	switch lower {
+	case "off", "no", "false", "0", "desactivar":
+		a.cfg.SandboxEnabled = false
+		a.addLog(msgOK, "Sandbox DESACTIVADO. No se ejecutarán scripts.")
+		return
+	case "on", "si", "sí", "true", "1", "activar":
+		resolved, err := sandbox.ResolveSafeRoot(a.cfg.SandboxDir)
+		if err != nil {
+			a.addLog(msgError, fmt.Sprintf("No se pudo activar sandbox: %v", err))
+			return
+		}
+		a.cfg.SandboxDir = resolved
+		a.cfg.SandboxEnabled = true
+		a.addLog(msgOK, fmt.Sprintf("Sandbox ACTIVADO en %s", resolved))
+		return
+	}
+	rawPath, _ := parsePathAndInstruction(arg)
+	resolved, err := sandbox.ResolveSafeRoot(rawPath)
+	if err != nil {
+		a.addLog(msgError, fmt.Sprintf("Ruta segura inválida: %v", err))
+		return
+	}
+	a.cfg.SandboxDir = resolved
+	a.cfg.SandboxEnabled = true
+	a.addLog(msgOK, fmt.Sprintf("Ruta segura activada: %s", resolved))
+}
+
+func (a *app) startManualNoteSave(note string) {
+	if a.busy {
+		a.addLog(msgWarn, "Espera a que termine la operación actual.")
+		return
+	}
+	a.busy = true
+	a.busyStatus = "Confirmando nota..."
+	workCtx, cancel := context.WithCancel(a.ctx)
+	a.taskCancel = cancel
+	go func() {
+		defer cancel()
+		ok := a.askConfirm(workCtx, "Guardar nota en memoria", note, "S: Guardar", "N: Cancelar")
+		if ok {
+			saved, err := a.mem.Save("nota", note, note, []string{"nota"})
+			if err != nil {
+				a.emit(uiEvent{kind: evDone, err: err})
+				return
+			}
+			a.emitLog(msgOK, fmt.Sprintf("Guardado en memoria (%s).", saved.ID))
+		} else {
+			a.emitLog(msgSystem, "Guardado cancelado.")
+		}
+		a.emit(uiEvent{kind: evDone})
+	}()
+}
+
+func (a *app) checkPortsAsync() {
+	go func() {
+		ping := func(c *llama.Client) string {
+			if c == nil || c.BaseURL() == "" {
+				return "no configurado"
+			}
+			pCtx, cancel := context.WithTimeout(a.ctx, 1500*time.Millisecond)
+			defer cancel()
+			if err := c.Health(pCtx); err != nil {
+				return "SIN RESPUESTA"
+			}
+			return "OK"
+		}
+		mm := "OFF"
+		if a.cfg.MultiModelEnabled {
+			mm = "ON"
+		}
+		em := "OFF"
+		if a.cfg.EmbedEnabled {
+			em = "ON"
+		}
+		a.emitLog(msgSystem, fmt.Sprintf("Multi-modelo [%s] · General %s (%s) · Código %s (%s) · Embed %s [%s] (%s)",
+			mm,
+			a.cfg.LlamaURL, ping(a.router.primary),
+			a.cfg.LlamaCodeURL, ping(a.router.code),
+			a.cfg.EmbedURL, em, ping(a.router.embed),
+		))
+	}()
+}
+
+func (a *app) listModelsAsync() {
+	go func() {
+		activeClient, targetLabel := a.router.forRole(a.ctx, a.cfg, a.cfg.ActiveProfile().Name, nil)
+		mCtx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
+		defer cancel()
+		models, err := activeClient.ListModels(mCtx)
+		if err != nil {
+			a.emitLog(msgError, fmt.Sprintf("Error listando modelos (%s): %v", targetLabel, err))
+			return
+		}
+		names := make([]string, 0, len(models))
+		for _, m := range models {
+			names = append(names, m.ID)
+		}
+		a.emitLog(msgSystem, fmt.Sprintf("Modelos en %s: %s", targetLabel, strings.Join(names, ", ")))
+	}()
+}
+
+func (a *app) askConfirm(ctx context.Context, title, summary, yesText, noText string) bool {
+	replyCh := make(chan bool, 1)
+	a.emit(uiEvent{
+		kind: evConfirm,
+		confirm: &confirmRequest{
+			title:   title,
+			summary: summary,
+			yesText: yesText,
+			noText:  noText,
+			replyCh: replyCh,
+		},
+	})
+	select {
+	case ans := <-replyCh:
+		return ans
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *app) startChatTurn(prompt string) {
+	a.busy = true
+	a.busyStatus = "Preparando..."
+	workCtx, cancel := context.WithCancel(a.ctx)
+	a.taskCancel = cancel
+
+	active := a.cfg.ActiveProfile()
+	cfgSnapshot := cloneConfig(a.cfg)
+	historySnap := append([]llama.Message(nil), a.history...)
+
+	go func() {
+		defer cancel()
+		userPrompt := prompt
+		forceNoTools := false
+
+		switch {
+		case strings.HasPrefix(prompt, "/buscar "):
+			query := strings.TrimSpace(strings.TrimPrefix(prompt, "/buscar "))
+			if query == "" {
+				a.emitLog(msgWarn, "Uso: /buscar <consulta>")
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+			a.emit(uiEvent{kind: evStatus, status: "Buscando en web..."})
+			results, err := websearch.Search(workCtx, query, cfgSnapshot.WebMaxResults)
+			if err != nil {
+				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error en búsqueda web: %w", err)})
+				return
+			}
+			if len(results) == 0 {
+				a.emitLog(msgSystem, "No se encontraron resultados.")
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+			var src strings.Builder
+			fmt.Fprintf(&src, "Fuentes (%d):", len(results))
+			for i, r := range results {
+				fmt.Fprintf(&src, "\n  %d. %s — %s", i+1, r.Title, r.URL)
+			}
+			a.emitLog(msgSystem, src.String())
+			userPrompt = fmt.Sprintf("Pregunta del usuario: %s\n\n%s", query, websearch.FormatResultsForPrompt(query, results))
+			forceNoTools = true
+
+		case strings.HasPrefix(prompt, "/web "):
+			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web "))
+			parts := strings.SplitN(rest, " ", 2)
+			targetURL := strings.TrimSpace(parts[0])
+			question := "Resume los datos principales de esta página en español."
+			if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+				question = strings.TrimSpace(parts[1])
+			}
+			a.emit(uiEvent{kind: evStatus, status: "Consultando URL..."})
+			page, err := websearch.FetchURL(workCtx, targetURL, 4000)
+			if err != nil {
+				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w", err)})
+				return
+			}
+			if page.Title != "" {
+				a.emitLog(msgSystem, fmt.Sprintf("Página: %s (%s)", page.Title, page.URL))
+			} else {
+				a.emitLog(msgSystem, fmt.Sprintf("Página: %s", page.URL))
+			}
+			userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, websearch.FormatPageForPrompt(page))
+			forceNoTools = true
+
+		case hasFileCommandPrefix(prompt):
+			rest, isSummarizeAlias := stripFileCommandPrefix(prompt)
+			filePath, instruction := parsePathAndInstruction(rest)
+			if filePath == "" {
+				a.emitLog(msgWarn, "Uso: /archivo <ruta> [orden]")
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+			if instruction == "" {
+				if isSummarizeAlias {
+					instruction = "Resume este archivo de forma clara y concisa en español."
+				} else {
+					instruction = "Resume los puntos principales de este archivo en español."
+				}
+			}
+			content, totalRunes, truncated, err := readLocalTextFile(filePath, maxFilePromptChars)
+			if err != nil {
+				a.emit(uiEvent{kind: evDone, err: err})
+				return
+			}
+			if truncated {
+				a.emitLog(msgSystem, fmt.Sprintf("Archivo cargado: %s (%d de %d caracteres, truncado).", filepath.Base(filePath), maxFilePromptChars, totalRunes))
+			} else {
+				a.emitLog(msgSystem, fmt.Sprintf("Archivo cargado: %s (%d caracteres).", filepath.Base(filePath), totalRunes))
+			}
+			userPrompt = fmt.Sprintf(
+				"Indicación del usuario: %s\n\nContenido del archivo %q (%s):\n---\n%s\n---\n\nResponde a la indicación del usuario basándote en el contenido del archivo anterior sin inventar datos que no aparezcan.",
+				instruction, filepath.Base(filePath), filePath, content,
+			)
+			forceNoTools = true
+
+		case !strings.HasPrefix(prompt, "/"):
+			if targetURL, question, ok := extractDirectURLIntent(prompt); ok {
+				a.emit(uiEvent{kind: evStatus, status: "Leyendo página..."})
+				page, err := websearch.FetchURL(workCtx, targetURL, 4000)
+				if err != nil {
+					a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w (no se usó el modelo para evitar inventar)", err)})
+					return
+				}
+				if page.Title != "" {
+					a.emitLog(msgSystem, fmt.Sprintf("Página: %s (%s)", page.Title, page.URL))
+				} else {
+					a.emitLog(msgSystem, fmt.Sprintf("Página: %s", page.URL))
+				}
+				userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, websearch.FormatPageForPrompt(page))
+				forceNoTools = true
+			}
+		}
+
+		historySnap = append(historySnap, llama.Message{Role: "user", Content: userPrompt})
+		sysText := active.SystemText + a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), prompt, 8)
+		reqMsgs := make([]llama.Message, 0, len(historySnap)+1)
+		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
+		reqMsgs = append(reqMsgs, historySnap...)
+
+		activeClient, targetLabel := a.router.forRole(workCtx, &cfgSnapshot, active.Name, a.emitLog)
+		var tools []llama.Tool
+		if !forceNoTools {
+			t := active.Tools
+			tools = llama.ToolsFromNames(t.SaveError, t.SearchMemory, t.WebSearch, t.FetchURL)
+		}
+
+		start := time.Now()
+		for round := 0; round < 3; round++ {
+			a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Generando (%s @ %s)...", active.Name, shortHostPort(targetLabel))})
+			a.emit(uiEvent{kind: evStartStream, prefix: "IA > "})
+
+			res, err := activeClient.ChatStream(workCtx, llama.ChatRequest{
+				Model:         active.Model,
+				Messages:      reqMsgs,
+				Tools:         tools,
+				Stream:        true,
+				Temperature:   active.Temperature,
+				TopP:          active.TopP,
+				MaxTokens:     active.MaxTokens,
+				RepeatPenalty: active.RepeatPenalty,
+			}, func(delta string, _ llama.StreamChunk) error {
+				a.emit(uiEvent{kind: evDelta, text: delta})
+				return nil
+			})
+
+			if err != nil {
+				if workCtx.Err() != nil {
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error de inferencia: %w", err)})
+				return
+			}
+
+			if len(res.ToolCalls) == 0 {
+				nextHistory := append(append([]llama.Message(nil), historySnap...), llama.Message{Role: "assistant", Content: res.Text})
+				a.emit(uiEvent{kind: evSetHistory, history: nextHistory})
+				meta := ""
+				if res.Timings != nil && res.Timings.PredictedPerSecond > 0 {
+					meta = fmt.Sprintf("[%s · %s · %d tok · %.1f tok/s · %s]",
+						active.Name,
+						shortHostPort(targetLabel),
+						res.Timings.PredictedN,
+						res.Timings.PredictedPerSecond,
+						time.Since(start).Round(time.Millisecond),
+					)
+				}
+				a.emit(uiEvent{kind: evEndStream, text: meta})
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+
+			reqMsgs = append(reqMsgs, llama.Message{Role: "assistant", Content: res.Text, ToolCalls: res.ToolCalls})
+
+			for _, tc := range res.ToolCalls {
+				var toolOutput string
+				switch tc.Function.Name {
+				case "buscar_errores":
+					if !active.Tools.SearchMemory {
+						toolOutput = "Herramienta buscar_errores desactivada por el usuario."
+						break
+					}
+					var args searchErrorArgs
+					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+					found := a.mem.SearchSemantic(workCtx, a.router.embedder(&cfgSnapshot), args.Query, 5)
+					raw, _ := json.Marshal(found)
+					toolOutput = string(raw)
+
+				case "guardar_error":
+					if !active.Tools.SaveError {
+						toolOutput = "Herramienta guardar_error desactivada por el usuario."
+						break
+					}
+					var args saveErrorArgs
+					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+						toolOutput = "Argumentos inválidos para guardar_error."
+						break
+					}
+					summary := args.Solution
+					if args.Context != "nota" && args.Error != args.Solution {
+						summary = fmt.Sprintf("%s -> %s", truncateOneLine(args.Error, 90), truncateOneLine(args.Solution, 120))
+					}
+					if a.askConfirm(workCtx, "Guardar en memoria", summary, "S: Guardar", "N: Cancelar") {
+						saved, err := a.mem.Save(args.Context, args.Error, args.Solution, args.Tags)
+						if err != nil {
+							toolOutput = fmt.Sprintf("No se pudo guardar: %v", err)
+						} else {
+							a.emitLog(msgOK, fmt.Sprintf("Guardado en memoria (%s).", saved.ID))
+							toolOutput = fmt.Sprintf("Guardado confirmado por el usuario con ID %s.", saved.ID)
+						}
+					} else {
+						a.emitLog(msgSystem, "Guardado cancelado.")
+						toolOutput = "El usuario canceló el guardado en memoria."
+					}
+
+				case "buscar_web":
+					if !active.Tools.WebSearch {
+						toolOutput = "Herramienta buscar_web desactivada por el usuario."
+						break
+					}
+					var args searchWebArgs
+					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+					maxRes := args.MaxResults
+					if maxRes <= 0 {
+						maxRes = cfgSnapshot.WebMaxResults
+					}
+					a.emitLog(msgSystem, fmt.Sprintf("[herramienta buscar_web: %q]", args.Query))
+					results, err := websearch.Search(workCtx, args.Query, maxRes)
+					if err != nil {
+						toolOutput = fmt.Sprintf("Error buscando en la web: %v", err)
+					} else {
+						toolOutput = websearch.FormatResultsForPrompt(args.Query, results)
+					}
+
+				case "leer_pagina":
+					if !active.Tools.FetchURL {
+						toolOutput = "Herramienta leer_pagina desactivada por el usuario."
+						break
+					}
+					var args fetchWebArgs
+					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+					a.emitLog(msgSystem, fmt.Sprintf("[herramienta leer_pagina: %s]", args.URL))
+					page, err := websearch.FetchURL(workCtx, args.URL, 4000)
+					if err != nil {
+						toolOutput = fmt.Sprintf("Error leyendo la página: %v", err)
+					} else {
+						toolOutput = websearch.FormatPageForPrompt(page)
+					}
+
+				default:
+					toolOutput = "Herramienta no soportada."
+				}
+
+				reqMsgs = append(reqMsgs, llama.Message{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Content:    toolOutput,
+				})
+			}
+		}
+
+		a.emit(uiEvent{kind: evDone})
+	}()
+}
+
+func (a *app) startPlanCreation(goal string) {
+	if strings.TrimSpace(goal) == "" {
+		a.addLog(msgWarn, "Uso: /plan <objetivo>")
+		return
+	}
+	a.cfg.SetProfile("agente")
+	a.busy = true
+	a.busyStatus = "Organizando plan (agente)..."
+	workCtx, cancel := context.WithCancel(a.ctx)
+	a.taskCancel = cancel
+	cfgSnapshot := cloneConfig(a.cfg)
+	active := a.cfg.ActiveProfile()
+
+	go func() {
+		defer cancel()
+		activeClient, targetLabel := a.router.forRole(workCtx, &cfgSnapshot, "agente", a.emitLog)
+		a.emitLog(msgSystem, fmt.Sprintf("[Planificador agente @ %s] Organizando: %s", shortHostPort(targetLabel), goal))
+		memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), goal, 6)
+
+		sysPrompt := active.SystemText + memBlock +
+			"\n\nDivide el objetivo del usuario en 2 a 4 tareas reales y concretas (NO uses frases genéricas ni copies ejemplos)." +
+			"\nResponde solo con una línea por tarea usando el separador | (sin saludos ni explicaciones):" +
+			"\nTAREA 1 | programador | nombre.ext | redactar el código concreto" +
+			"\nReglas: en la segunda columna escribe exactamente 'programador' (código/scripts) o 'agente' (análisis/revisión)." +
+			" En la tercera columna escribe el nombre real del archivo si aplica (o '-' si no aplica). En la cuarta columna escribe la acción específica."
+
+		res, err := activeClient.ChatStream(workCtx, llama.ChatRequest{
+			Model: active.Model,
+			Messages: []llama.Message{
+				{Role: "system", Content: sysPrompt},
+				{Role: "user", Content: goal},
+			},
+			Stream:        true,
+			Temperature:   0.15,
+			TopP:          0.8,
+			MaxTokens:     900,
+			RepeatPenalty: 1.05,
+		}, func(_ string, _ llama.StreamChunk) error {
+			return nil
+		})
+		if err != nil {
+			if workCtx.Err() != nil {
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+			a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error generando plan: %w", err)})
+			return
+		}
+
+		plan := planner.ParseTasksFromLLM(goal, res.Text)
+		if a.planStore != nil {
+			if err := a.planStore.Save(plan); err != nil {
+				a.emitLog(msgWarn, fmt.Sprintf("No se pudo guardar el plan en disco: %v", err))
+			}
+		}
+		a.emitLog(msgOK, fmt.Sprintf("Plan guardado con %d tareas. Pulsa [F5 Plan] para verlo o [F6 Ejecutar] para correrlo.", len(plan.Tasks)))
+		for _, t := range plan.Tasks {
+			sc := ""
+			if t.Script != "" {
+				sc = " · " + t.Script
+			}
+			a.emitLog(msgSystem, fmt.Sprintf("  #%d (%s%s) %s", t.ID, t.Role, sc, t.Title))
+		}
+		a.emit(uiEvent{kind: evReloadPlan})
+		a.emit(uiEvent{kind: evDone})
+	}()
+}
+
+func (a *app) startExecutionLoop(rawArgs string) {
+	if a.planStore == nil {
+		a.addLog(msgError, "El almacén de planes no está disponible.")
+		return
+	}
+	a.cfg.SetProfile("agente")
+	a.busy = true
+	a.busyStatus = "Ejecutando bucle..."
+	workCtx, cancel := context.WithCancel(a.ctx)
+	a.taskCancel = cancel
+	cfgSnapshot := cloneConfig(a.cfg)
+
+	go func() {
+		defer cancel()
+		maxLoops := cfgSnapshot.AgentMaxLoops
+		sleepDur := time.Duration(cfgSnapshot.AgentSleepSec) * time.Second
+
+		remainingArgs := strings.TrimSpace(rawArgs)
+		if strings.HasPrefix(remainingArgs, "--pasos ") {
+			parts := strings.Fields(remainingArgs)
+			if len(parts) >= 2 {
+				if n, err := strconv.Atoi(parts[1]); err == nil && n > 0 && n <= 30 {
+					maxLoops = n
+				}
+				remainingArgs = strings.TrimSpace(strings.Join(parts[2:], " "))
+			}
+		}
+
+		var plan *planner.Plan
+		var err error
+		if remainingArgs != "" {
+			scriptName, order := parsePathAndInstruction(remainingArgs)
+			if order == "" {
+				order = fmt.Sprintf("Ejecuta %s dentro del sandbox, verifica el resultado y explica si hay errores.", scriptName)
+			}
+			plan = &planner.Plan{
+				Goal: order,
+				Tasks: []planner.Task{
+					{
+						ID:     1,
+						Title:  order,
+						Role:   "programador",
+						Script: scriptName,
+						Status: "pendiente",
+					},
+				},
+			}
+			_ = a.planStore.Save(plan)
+			a.emit(uiEvent{kind: evReloadPlan})
+		} else {
+			plan, err = a.planStore.Load()
+			if err != nil {
+				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error cargando plan: %w", err)})
+				return
+			}
+			if plan == nil || len(plan.Tasks) == 0 {
+				a.emitLog(msgWarn, "No hay tareas pendientes. Crea un plan primero con: /plan <objetivo>")
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+		}
+
+		a.emitLog(msgSystem, fmt.Sprintf("=== BUCLE CONTROLADO · máx %d · sleep %s · sandbox %v ===", maxLoops, sleepDur, cfgSnapshot.SandboxEnabled))
+
+		executed := 0
+		executedScripts := make(map[string]bool)
+		lastScriptSummary := ""
+
+		for i := range plan.Tasks {
+			if executed >= maxLoops {
+				a.emitLog(msgWarn, fmt.Sprintf("Límite de %d bucles alcanzado. Pulsa [F6 Ejecutar] para continuar.", maxLoops))
+				break
+			}
+			if workCtx.Err() != nil {
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+			task := &plan.Tasks[i]
+			if task.Status == "ok" {
+				continue
+			}
+
+			executed++
+			task.Attempts++
+			task.Status = "en_curso"
+			_ = a.planStore.Save(plan)
+			a.emit(uiEvent{kind: evReloadPlan})
+
+			role := task.Role
+			if role == "" {
+				role = "agente"
+			}
+			roleClient, targetLabel := a.router.forRole(workCtx, &cfgSnapshot, role, a.emitLog)
+			roleProfile := cfgSnapshot.Profiles[role]
+			if roleProfile.Name == "" {
+				roleProfile = cfgSnapshot.ActiveProfile()
+			}
+
+			a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Bucle %d/%d · #%d (%s @ %s)", executed, maxLoops, task.ID, role, shortHostPort(targetLabel))})
+			a.emitLog(msgSystem, fmt.Sprintf("[bucle %d/%d · #%d · %s @ %s] %s", executed, maxLoops, task.ID, role, shortHostPort(targetLabel), task.Title))
+
+			memQuery := task.Title + " " + task.Script
+			memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), memQuery, 6)
+
+			lowerTitle := strings.ToLower(task.Title)
+			isWriteTask := strings.HasPrefix(lowerTitle, "escribir ") || strings.HasPrefix(lowerTitle, "crear ") || strings.HasPrefix(lowerTitle, "generar ")
+			if task.Script != "" && cfgSnapshot.SandboxEnabled && !isWriteTask && !executedScripts[task.Script] {
+				safeRoot, rootErr := sandbox.ResolveSafeRoot(cfgSnapshot.SandboxDir)
+				if rootErr == nil {
+					if _, valErr := sandbox.ValidateScriptPath(safeRoot, task.Script, cfgSnapshot.SandboxAllowedExt); valErr == nil {
+						executedScripts[task.Script] = true
+						a.emitLog(msgSystem, fmt.Sprintf("Ejecutando script seguro: %s (timeout %ds)...", task.Script, cfgSnapshot.SandboxTimeoutSec))
+						runRes := sandbox.RunScript(workCtx, sandbox.RunOptions{
+							SafeRoot:       safeRoot,
+							ScriptPath:     task.Script,
+							AllowedExts:    cfgSnapshot.SandboxAllowedExt,
+							Timeout:        time.Duration(cfgSnapshot.SandboxTimeoutSec) * time.Second,
+							MaxOutputChars: cfgSnapshot.SandboxMaxOutputChars,
+						})
+						if runRes.ExitCode == 0 && runRes.Err == nil {
+							lastScriptSummary = fmt.Sprintf("Script %s ejecutado correctamente (%s). Salida:\n%s",
+								task.Script, runRes.Duration.Round(time.Millisecond), runRes.Output)
+							a.emitLog(msgOK, fmt.Sprintf("Script OK (%s): %s", runRes.Duration.Round(time.Millisecond), truncateOneLine(runRes.Output, 180)))
+							task.Status = "ok"
+							task.Result = "OK: " + truncateOneLine(runRes.Output, 160)
+							_ = a.planStore.Save(plan)
+							a.emit(uiEvent{kind: evReloadPlan})
+							if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
+								a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Enfriando %s...", sleepDur)})
+								if !sleepWithContext(workCtx, sleepDur) {
+									a.emit(uiEvent{kind: evDone})
+									return
+								}
+							}
+							continue
+						}
+
+						errSummary := ""
+						if runRes.Err != nil {
+							errSummary = runRes.Err.Error()
+						}
+						lastScriptSummary = fmt.Sprintf("Script %s falló (código %d): %s\nSalida:\n%s",
+							task.Script, runRes.ExitCode, errSummary, runRes.Output)
+						a.emitLog(msgError, fmt.Sprintf("Fallo en %s (código %d): %s", task.Script, runRes.ExitCode, truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 180)))
+
+						diagPrompt := fmt.Sprintf(
+							"El script %q falló al ejecutarse en el sandbox.\nCódigo de salida: %d\nError: %s\nSalida:\n%s\n\n"+
+								"Indica brevemente:\n1) Causa exacta del fallo.\n2) Solución concreta en una frase.\n3) Qué evitar en el futuro.",
+							task.Script, runRes.ExitCode, errSummary, runRes.Output,
+						)
+						a.emit(uiEvent{kind: evStartStream, prefix: "IA (diagnóstico) > "})
+						diagRes, diagErr := roleClient.ChatStream(workCtx, llama.ChatRequest{
+							Model: roleProfile.Model,
+							Messages: []llama.Message{
+								{Role: "system", Content: roleProfile.SystemText + memBlock},
+								{Role: "user", Content: diagPrompt},
+							},
+							Stream:        true,
+							Temperature:   0.15,
+							TopP:          0.8,
+							MaxTokens:     700,
+							RepeatPenalty: 1.05,
+						}, func(delta string, _ llama.StreamChunk) error {
+							a.emit(uiEvent{kind: evDelta, text: delta})
+							return nil
+						})
+						if diagErr != nil && workCtx.Err() != nil {
+							a.emit(uiEvent{kind: evDone})
+							return
+						}
+						task.Status = "error"
+						task.Result = truncateOneLine(errSummary+" "+runRes.Output, 160)
+						_ = a.planStore.Save(plan)
+						a.emit(uiEvent{kind: evReloadPlan})
+
+						if diagErr == nil && strings.TrimSpace(diagRes.Text) != "" {
+							errTxt := truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 140)
+							solTxt := truncateOneLine(diagRes.Text, 180)
+							if a.askConfirm(workCtx, "Guardar error en memoria", fmt.Sprintf("%s -> %s", errTxt, solTxt), "S: Guardar", "N: Omitir") {
+								tags := []string{"sandbox", "ejecucion", strings.TrimPrefix(strings.ToLower(filepath.Ext(task.Script)), ".")}
+								if saved, sErr := a.mem.Save("sandbox:"+task.Script, truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 220), truncateOneLine(diagRes.Text, 320), tags); sErr == nil {
+									a.emitLog(msgOK, fmt.Sprintf("Error y solución guardados (%s).", saved.ID))
+								} else {
+									a.emitLog(msgError, fmt.Sprintf("No se pudo guardar en memoria: %v", sErr))
+								}
+							} else {
+								a.emitLog(msgSystem, "Guardado en memoria omitido.")
+							}
+						}
+
+						if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
+							a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Enfriando %s...", sleepDur)})
+							if !sleepWithContext(workCtx, sleepDur) {
+								a.emit(uiEvent{kind: evDone})
+								return
+							}
+						}
+						continue
+					}
+				}
+			}
+
+			taskPrompt := fmt.Sprintf("Objetivo general: %s\nTarea #%d: %s", plan.Goal, task.ID, task.Title)
+			if lastScriptSummary != "" && role == "agente" {
+				taskPrompt += "\n\nResultado real del sandbox:\n" + lastScriptSummary
+			}
+			if task.Script != "" {
+				taskPrompt += fmt.Sprintf("\nArchivo sugerido en sandbox: %s (si entregas código, inclúyelo en un único bloque ``` ... ```).", task.Script)
+			}
+
+			a.emit(uiEvent{kind: evStartStream, prefix: fmt.Sprintf("IA (%s) > ", role)})
+			res, chatErr := roleClient.ChatStream(workCtx, llama.ChatRequest{
+				Model: roleProfile.Model,
+				Messages: []llama.Message{
+					{Role: "system", Content: roleProfile.SystemText + memBlock},
+					{Role: "user", Content: taskPrompt},
+				},
+				Stream:        true,
+				Temperature:   roleProfile.Temperature,
+				TopP:          roleProfile.TopP,
+				MaxTokens:     roleProfile.MaxTokens,
+				RepeatPenalty: roleProfile.RepeatPenalty,
+			}, func(delta string, _ llama.StreamChunk) error {
+				a.emit(uiEvent{kind: evDelta, text: delta})
+				return nil
+			})
+
+			if chatErr != nil {
+				if workCtx.Err() != nil {
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				a.emitLog(msgError, fmt.Sprintf("Error en tarea #%d: %v", task.ID, chatErr))
+				task.Status = "error"
+				task.Result = truncateOneLine(chatErr.Error(), 160)
+				_ = a.planStore.Save(plan)
+				a.emit(uiEvent{kind: evReloadPlan})
+			} else {
+				task.Status = "ok"
+				task.Result = truncateOneLine(res.Text, 160)
+
+				if task.Script != "" && cfgSnapshot.SandboxEnabled {
+					if codeBlock := extractFirstCodeBlock(res.Text); codeBlock != "" {
+						targetInfo := fmt.Sprintf("%s/%s (%d bytes)", cfgSnapshot.SandboxDir, task.Script, len(codeBlock))
+						if a.askConfirm(workCtx, "Guardar script en sandbox", targetInfo, "S: Guardar", "N: Cancelar") {
+							safeRoot, rootErr := sandbox.ResolveSafeRoot(cfgSnapshot.SandboxDir)
+							if rootErr == nil {
+								if written, wErr := sandbox.WriteSafeScript(safeRoot, task.Script, codeBlock, cfgSnapshot.SandboxAllowedExt); wErr == nil {
+									a.emitLog(msgOK, fmt.Sprintf("Script guardado en %s", written))
+								} else {
+									a.emitLog(msgError, fmt.Sprintf("No se pudo guardar en sandbox: %v", wErr))
+								}
+							}
+						} else {
+							a.emitLog(msgSystem, "Guardado de script cancelado.")
+						}
+					}
+				}
+				_ = a.planStore.Save(plan)
+				a.emit(uiEvent{kind: evReloadPlan})
+			}
+
+			if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
+				a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Enfriando %s...", sleepDur)})
+				if !sleepWithContext(workCtx, sleepDur) {
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+			}
+		}
+
+		a.emitLog(msgOK, "Bucle de ejecución finalizado. Pulsa [F5 Plan] para revisar el estado.")
+		a.emit(uiEvent{kind: evDone})
+	}()
+}
+
+// --- Renderizado ANSI con barra inferior de botones clicables ---
+
+func (a *app) render() {
+	w := max(40, a.width)
+	h := max(10, a.height)
+	a.buttons = nil
+
+	var out strings.Builder
+	out.WriteString("\x1b[?25l\x1b[H") // ocultar cursor durante el dibujado
+
+	// 1. Barra superior de estado (fila 1).
+	p := a.cfg.ActiveProfile()
+	mm := "OFF"
+	if a.cfg.MultiModelEnabled {
+		mm = "ON"
+	}
+	em := "OFF"
+	if a.cfg.EmbedEnabled {
+		em = "ON"
+	}
+	sb := "OFF"
+	if a.cfg.SandboxEnabled {
+		sb = "ON"
+	}
+	headerText := fmt.Sprintf(" GoLlama TUI | %s (%s) | Multi:%s | Embed:%s | Sandbox:%s | Herram:%d/4",
+		p.Label, shortHostPort(a.cfg.ResolveProfileURL(p.Name)), mm, em, sb, p.ActiveToolsCount())
+	if a.busy && a.busyStatus != "" {
+		headerText += " | " + a.busyStatus
+	}
+	headerText = padOrTrim(headerText, w)
+	out.WriteString(ansiBgHeader + ansiBold + ansiFgCyan + headerText + ansiReset + "\r\n")
+
+	// 2. Calcular filas ocupadas por barra de botones (1 o 2 filas) + input + confirmación + panel.
+	btnDefs := a.buttonDefs()
+	btnRows := layoutButtonRows(btnDefs, w)
+	confirmRows := 0
+	if a.pendingConf != nil {
+		confirmRows = 2
+	}
+	inputRows := 1
+	// Separador superior sobre input.
+	sepRows := 1
+
+	bodyHeight := h - 1 - sepRows - inputRows - confirmRows - len(btnRows)
+	if bodyHeight < 3 {
+		bodyHeight = 3
+	}
+
+	// 3. Dibujar contenido principal o panel superpuesto.
+	if a.panel != panelNone {
+		a.renderPanel(&out, w, bodyHeight, 2)
+	} else {
+		a.renderChat(&out, w, bodyHeight)
+	}
+
+	// 4. Línea separadora.
+	out.WriteString(ansiFgMuted + strings.Repeat("─", w) + ansiReset + "\r\n")
+
+	// 5. Fila(s) de confirmación inline con botones clicables (si aplica).
+	currentRow := 1 + bodyHeight + 1
+	if a.pendingConf != nil {
+		currentRow++
+		titleLine := padOrTrim(fmt.Sprintf(" Confirmar [%s]: %s", a.pendingConf.title, a.pendingConf.summary), w)
+		out.WriteString(ansiBgPanel + ansiBold + ansiFgYellow + titleLine + ansiReset + "\r\n")
+
+		currentRow++
+		yesLabel := " [" + a.pendingConf.yesText + "] "
+		noLabel := " [" + a.pendingConf.noText + "] "
+		hint := " (pulsa S, N o haz clic)"
+		out.WriteString(ansiBgPanel + " ")
+		x := 2
+		yesLen := utf8.RuneCountInString(yesLabel)
+		out.WriteString(ansiBgBtnYes + ansiBold + ansiFgWhite + yesLabel + ansiReset + ansiBgPanel)
+		a.buttons = append(a.buttons, btnRect{x1: x, x2: x + yesLen - 1, y: currentRow, action: "confirm_yes"})
+		x += yesLen
+		out.WriteString("  ")
+		x += 2
+		noLen := utf8.RuneCountInString(noLabel)
+		out.WriteString(ansiBgBtnNo + ansiBold + ansiFgWhite + noLabel + ansiReset + ansiBgPanel)
+		a.buttons = append(a.buttons, btnRect{x1: x, x2: x + noLen - 1, y: currentRow, action: "confirm_no"})
+		x += noLen
+		used := x - 1
+		rest := padOrTrim(hint, max(0, w-used))
+		out.WriteString(ansiFgMuted + rest + ansiReset + "\r\n")
+	}
+
+	// 6. Línea de entrada.
+	currentRow++
+	inputRow := currentRow
+	promptPrefix := fmt.Sprintf("[%s] > ", p.Name)
+	promptLen := utf8.RuneCountInString(promptPrefix)
+	availInput := max(8, w-promptLen-1)
+	viewStart := 0
+	if a.cursor > availInput-1 {
+		viewStart = a.cursor - availInput + 1
+	}
+	viewEnd := min(len(a.inputRunes), viewStart+availInput)
+	visibleInput := string(a.inputRunes[viewStart:viewEnd])
+	cursorCol := promptLen + (a.cursor - viewStart) + 1
+
+	inputFill := max(0, w-promptLen-utf8.RuneCountInString(visibleInput))
+	out.WriteString(ansiBgInput + ansiBold + ansiFgCyan + promptPrefix + ansiReset + ansiBgInput + ansiFgWhite + visibleInput + strings.Repeat(" ", inputFill) + ansiReset + "\r\n")
+
+	// 7. Barra inferior de botones clicables.
+	for rIdx, row := range btnRows {
+		currentRow++
+		used := 0
+		x := 1
+		for _, item := range row {
+			if used > 0 {
+				out.WriteString(" ")
+				used++
+				x++
+			}
+			bg := ansiBgBtn
+			fg := ansiFgWhite
+			if item.active {
+				bg = ansiBgBtnAct
+				fg = ansiBold + ansiFgWhite
+			}
+			text := item.label
+			tLen := utf8.RuneCountInString(text)
+			out.WriteString(bg + fg + text + ansiReset)
+			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + tLen - 1, y: currentRow, action: item.action})
+			x += tLen
+			used += tLen
+		}
+		if used < w {
+			out.WriteString(ansiClearEOL)
+		}
+		if rIdx < len(btnRows)-1 {
+			out.WriteString("\r\n")
+		}
+	}
+
+	// Posicionar cursor real en la caja de entrada.
+	if a.pendingConf == nil {
+		fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[?25h", inputRow, min(w, cursorCol))
+	}
+
+	_, _ = os.Stdout.WriteString(out.String())
+}
+
+type btnDef struct {
+	label  string
+	action string
+	active bool
+}
+
+func (a *app) buttonDefs() []btnDef {
+	return []btnDef{
+		{label: " F1 Perfil ", action: "cycle_profile", active: false},
+		{label: " F2 Multi ", action: "toggle_multi", active: a.cfg.MultiModelEnabled},
+		{label: " F3 Herram ", action: "toggle_tools", active: a.panel == panelTools},
+		{label: " F4 Sandbox ", action: "toggle_sandbox", active: a.cfg.SandboxEnabled},
+		{label: " F5 Plan ", action: "toggle_plan", active: a.panel == panelPlan},
+		{label: " F6 Ejecutar ", action: "run_plan", active: a.busy},
+		{label: " F7 Memoria ", action: "toggle_memory", active: a.panel == panelMemory},
+		{label: " F8 Ayuda ", action: "toggle_help", active: a.panel == panelHelp},
+		{label: " F9 Limpiar ", action: "clear_chat", active: false},
+		{label: " F10 Salir ", action: "quit", active: false},
+	}
+}
+
+func layoutButtonRows(defs []btnDef, width int) [][]btnDef {
+	var rows [][]btnDef
+	var current []btnDef
+	used := 0
+	for _, d := range defs {
+		l := utf8.RuneCountInString(d.label)
+		need := l
+		if len(current) > 0 {
+			need++ // espacio separador
+		}
+		if len(current) > 0 && used+need > width {
+			rows = append(rows, current)
+			current = []btnDef{d}
+			used = l
+		} else {
+			current = append(current, d)
+			used += need
+		}
+	}
+	if len(current) > 0 {
+		rows = append(rows, current)
+	}
+	return rows
+}
+
+func (a *app) renderChat(out *strings.Builder, width, height int) {
+	type wrappedRow struct {
+		color string
+		text  string
+	}
+	var allRows []wrappedRow
+	for _, m := range a.messages {
+		color := ansiFgWhite
+		switch m.kind {
+		case msgUser:
+			color = ansiBold + ansiFgCyan
+		case msgAssistant:
+			color = ansiFgWhite
+		case msgOK:
+			color = ansiFgGreen
+		case msgWarn:
+			color = ansiFgYellow
+		case msgError:
+			color = ansiFgRed
+		case msgSystem:
+			color = ansiFgMuted
+		}
+		full := m.prefix + m.text
+		parts := wrapText(full, width)
+		for i, part := range parts {
+			rowColor := color
+			if m.kind == msgAssistant && i == 0 && strings.HasPrefix(part, m.prefix) {
+				// Dejar el prefijo IA destacado y el resto en blanco legible.
+				allRows = append(allRows, wrappedRow{color: "", text: ansiBold + ansiFgBlue + m.prefix + ansiReset + ansiFgWhite + strings.TrimPrefix(part, m.prefix)})
+				continue
+			}
+			allRows = append(allRows, wrappedRow{color: rowColor, text: part})
+		}
+	}
+
+	maxScroll := max(0, len(allRows)-height)
+	if a.scrollLines > maxScroll {
+		a.scrollLines = maxScroll
+	}
+	end := len(allRows) - a.scrollLines
+	start := max(0, end-height)
+
+	shown := 0
+	for i := start; i < end && shown < height; i++ {
+		r := allRows[i]
+		if r.color != "" {
+			out.WriteString(r.color + r.text + ansiReset + ansiClearEOL + "\r\n")
+		} else {
+			out.WriteString(r.text + ansiReset + ansiClearEOL + "\r\n")
+		}
+		shown++
+	}
+	for shown < height {
+		out.WriteString(ansiClearEOL + "\r\n")
+		shown++
+	}
+}
+
+func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
+	linesDrawn := 0
+	writeLine := func(color, text string) {
+		if linesDrawn >= height {
+			return
+		}
+		trimmed := padOrTrim(" "+text, width)
+		out.WriteString(ansiBgPanel + color + trimmed + ansiReset + "\r\n")
+		linesDrawn++
+	}
+
+	switch a.panel {
+	case panelTools:
+		p := a.cfg.ActiveProfile()
+		allTools := llama.ToolsFromNames(true, true, true, true)
+		activeTools := llama.ToolsFromNames(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL)
+		fullCost := llama.EstimateToolTokens(allTools)
+		activeCost := llama.EstimateToolTokens(activeTools)
+		saved := max(0, fullCost-activeCost)
+
+		writeLine(ansiBold+ansiFgCyan, fmt.Sprintf("HERRAMIENTAS (%s) — clic o teclas 1-4 · [t] todas ON · [n] todas OFF · [Esc] volver", p.Label))
+		writeLine(ansiFgMuted, "")
+
+		items := []struct {
+			num  string
+			key  string
+			on   bool
+			desc string
+			cost int
+		}{
+			{"1", "guardar_error", p.Tools.SaveError, "Proponer guardar errores/notas (pide confirmación)", llama.EstimateToolTokens(llama.ToolsFromNames(true, false, false, false))},
+			{"2", "buscar_errores", p.Tools.SearchMemory, "Buscar en memoria antes de responder", llama.EstimateToolTokens(llama.ToolsFromNames(false, true, false, false))},
+			{"3", "buscar_web", p.Tools.WebSearch, "Permitir búsquedas automáticas en internet", llama.EstimateToolTokens(llama.ToolsFromNames(false, false, true, false))},
+			{"4", "leer_pagina", p.Tools.FetchURL, "Permitir leer una URL pública indicada", llama.EstimateToolTokens(llama.ToolsFromNames(false, false, false, true))},
+		}
+		for _, it := range items {
+			rowNum := startRow + linesDrawn
+			st := "[OFF]"
+			col := ansiFgMuted
+			if it.on {
+				st = "[ON ]"
+				col = ansiFgGreen
+			}
+			line := fmt.Sprintf("[%s] %s %-15s (~%d tok) - %s", it.num, st, it.key, it.cost, it.desc)
+			writeLine(col, line)
+			a.buttons = append(a.buttons, btnRect{x1: 1, x2: width, y: rowNum, action: "tool_" + it.num})
+		}
+
+		writeLine(ansiFgMuted, "")
+		writeLine(ansiFgWhite, fmt.Sprintf("Activas: %d/4 · Costo aprox.: ~%d tok/turno · Ahorro: ~%d tok/turno", p.ActiveToolsCount(), activeCost, saved))
+		if linesDrawn < height {
+			rowNum := startRow + linesDrawn
+			out.WriteString(ansiBgPanel + " ")
+			b1 := " [T: Todas ON] "
+			b2 := " [N: Todas OFF] "
+			b3 := " [Esc: Cerrar] "
+			x := 2
+			out.WriteString(ansiBgBtnYes + ansiBold + ansiFgWhite + b1 + ansiReset + ansiBgPanel + " ")
+			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + utf8.RuneCountInString(b1) - 1, y: rowNum, action: "tools_all_on"})
+			x += utf8.RuneCountInString(b1) + 1
+			out.WriteString(ansiBgBtnNo + ansiBold + ansiFgWhite + b2 + ansiReset + ansiBgPanel + " ")
+			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + utf8.RuneCountInString(b2) - 1, y: rowNum, action: "tools_all_off"})
+			x += utf8.RuneCountInString(b2) + 1
+			out.WriteString(ansiBgBtn + ansiFgWhite + b3 + ansiReset + ansiBgPanel)
+			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + utf8.RuneCountInString(b3) - 1, y: rowNum, action: "close_panel"})
+			x += utf8.RuneCountInString(b3)
+			out.WriteString(strings.Repeat(" ", max(0, width-x+1)) + ansiReset + "\r\n")
+			linesDrawn++
+		}
+
+	case panelPlan:
+		writeLine(ansiBold+ansiFgCyan, "PLAN ACTIVO (data/current_plan.json) — [F6 Ejecutar] · [Esc] volver")
+		writeLine(ansiFgMuted, "")
+		if a.cachedPlan == nil || len(a.cachedPlan.Tasks) == 0 {
+			writeLine(ansiFgMuted, "No hay ningún plan activo.")
+			writeLine(ansiFgWhite, "Crea uno escribiendo: /plan <objetivo>")
+		} else {
+			writeLine(ansiFgWhite, "Objetivo: "+a.cachedPlan.Goal)
+			writeLine(ansiFgMuted, "")
+			for _, t := range a.cachedPlan.Tasks {
+				icon := "[ ]"
+				col := ansiFgWhite
+				switch t.Status {
+				case "ok":
+					icon = "[OK]"
+					col = ansiFgGreen
+				case "error":
+					icon = "[ERR]"
+					col = ansiFgRed
+				case "en_curso":
+					icon = "[...]"
+					col = ansiFgYellow
+				}
+				sc := ""
+				if t.Script != "" {
+					sc = " · " + t.Script
+				}
+				writeLine(col, fmt.Sprintf("%s #%d (%s%s) %s", icon, t.ID, t.Role, sc, t.Title))
+				if t.Result != "" {
+					writeLine(ansiFgMuted, "     -> "+truncateOneLine(t.Result, max(20, width-10)))
+				}
+			}
+		}
+
+	case panelMemory:
+		entries := a.mem.List()
+		writeLine(ansiBold+ansiFgCyan, fmt.Sprintf("MEMORIA CONFIRMADA (%d entradas) — /guardar <nota> · /olvidar <id> · [Esc] volver", len(entries)))
+		writeLine(ansiFgMuted, "")
+		if len(entries) == 0 {
+			writeLine(ansiFgMuted, "La memoria está vacía.")
+		} else {
+			for _, e := range entries {
+				if linesDrawn >= height {
+					break
+				}
+				if e.Context == "nota" || e.Error == e.Solution {
+					writeLine(ansiFgWhite, fmt.Sprintf("[%s] Nota: %s (x%d)", e.ID, e.Solution, e.Hits))
+				} else {
+					writeLine(ansiFgWhite, fmt.Sprintf("[%s] %s -> %s (x%d)", e.ID, truncateOneLine(e.Error, 45), truncateOneLine(e.Solution, 60), e.Hits))
+				}
+			}
+		}
+
+	case panelHelp:
+		writeLine(ansiBold+ansiFgCyan, "AYUDA RÁPIDA DE GOLLAMA TUI — [Esc] volver")
+		writeLine(ansiFgMuted, "")
+		helpLines := []string{
+			"Botones / teclas: F1 Perfil · F2 Multi · F3 Herramientas · F4 Sandbox · F5 Plan",
+			"                  F6 Ejecutar · F7 Memoria · F8 Ayuda · F9 Limpiar · F10 Salir",
+			"Navegación:       Rueda del ratón o PgUp/PgDn para desplazar · ↑/↓ historial · Ctrl+C cancelar/salir",
+			"",
+			"Comandos útiles:",
+			"  /buscar <consulta>       Buscar en internet (sin API key) y responder con fuentes",
+			"  /web <url> [pregunta]    Leer una página pública http/https",
+			"  /archivo <ruta> [orden]  Leer archivo de texto local (alias: /leer, /file, /resumir, /resume)",
+			"  /modelos [on|off]        Ver puertos o activar reparto entre :8080 y :8082",
+			"  /modelos embed on|off    Activar/desactivar apoyo semántico nomic-embed-text",
+			"  /sandbox <ruta|on|off>   Configurar y activar ruta segura de scripts",
+			"  /plan <objetivo>         Organizar tareas en modo agente (/plan limpiar para borrar)",
+			"  /ejecutar [script]       Iniciar bucle controlado con sleep (--pasos N)",
+			"  /guardar <nota>          Guardar dato en memoria con confirmación",
+			"  /olvidar <id>            Eliminar entrada de memoria",
+			"  /perfil <nombre>         Cambiar entre charla, programador o agente",
+			"  /recargar                Releer .env al instante sin reiniciar",
+			"  /restablecer             Volver a los valores iniciales de charla",
+		}
+		for _, hl := range helpLines {
+			writeLine(ansiFgWhite, hl)
+		}
+	}
+
+	for linesDrawn < height {
+		out.WriteString(ansiBgPanel + strings.Repeat(" ", width) + ansiReset + "\r\n")
+		linesDrawn++
+	}
+}
+
+// --- Utilidades compartidas de formato, archivos e intención de URL ---
+
+func shortHostPort(rawURL string) string {
+	s := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rawURL), "https://"), "http://")
+	if idx := strings.Index(s, "/"); idx != -1 {
+		s = s[:idx]
+	}
+	if s == "" {
+		return rawURL
+	}
+	return s
+}
+
+func padOrTrim(s string, width int) string {
+	runes := []rune(s)
+	if len(runes) > width {
+		if width <= 1 {
+			return string(runes[:width])
+		}
+		return string(runes[:width-1]) + "…"
+	}
+	if len(runes) < width {
+		return s + strings.Repeat(" ", width-len(runes))
+	}
+	return s
+}
+
+func wrapText(s string, width int) []string {
+	if width <= 4 {
+		return []string{s}
+	}
+	var out []string
+	cleaned := strings.ReplaceAll(s, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "")
+	cleaned = strings.ReplaceAll(cleaned, "\t", "    ")
+	paragraphs := strings.Split(cleaned, "\n")
+	for _, para := range paragraphs {
+		if para == "" {
+			out = append(out, "")
+			continue
+		}
+		runes := []rune(para)
+		for len(runes) > width {
+			split := width
+			// Intentar cortar en espacio para no partir palabras.
+			for i := width; i > width/2; i-- {
+				if runes[i-1] == ' ' {
+					split = i
+					break
+				}
+			}
+			chunk := strings.TrimRight(string(runes[:split]), " ")
+			out = append(out, chunk)
+			runes = runes[split:]
+			for len(runes) > 0 && runes[0] == ' ' {
+				runes = runes[1:]
+			}
+		}
+		out = append(out, string(runes))
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
+}
+
+const (
+	maxFileReadBytes   = 256 * 1024
+	maxFilePromptChars = 12000
+)
+
+func hasFileCommandPrefix(prompt string) bool {
+	return strings.HasPrefix(prompt, "/archivo ") ||
+		strings.HasPrefix(prompt, "/leer ") ||
+		strings.HasPrefix(prompt, "/file ") ||
+		strings.HasPrefix(prompt, "/resumir ") ||
+		strings.HasPrefix(prompt, "/resume ")
+}
+
+func stripFileCommandPrefix(prompt string) (rest string, isSummarize bool) {
+	switch {
+	case strings.HasPrefix(prompt, "/archivo "):
+		return strings.TrimPrefix(prompt, "/archivo "), false
+	case strings.HasPrefix(prompt, "/leer "):
+		return strings.TrimPrefix(prompt, "/leer "), false
+	case strings.HasPrefix(prompt, "/file "):
+		return strings.TrimPrefix(prompt, "/file "), false
+	case strings.HasPrefix(prompt, "/resumir "):
+		return strings.TrimPrefix(prompt, "/resumir "), true
+	default:
+		return strings.TrimPrefix(prompt, "/resume "), true
+	}
+}
+
+func expandHomePath(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func parsePathAndInstruction(input string) (string, string) {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return "", ""
+	}
+	var pathBuf strings.Builder
+	i := 0
+	if s[0] == '"' || s[0] == '\'' {
+		quote := s[0]
+		i++
+		for i < len(s) {
+			if s[i] == quote {
+				i++
+				break
+			}
+			pathBuf.WriteByte(s[i])
+			i++
+		}
+	} else {
+		for i < len(s) {
+			ch := s[i]
+			if ch == '\\' && i+1 < len(s) && s[i+1] == ' ' {
+				pathBuf.WriteByte(' ')
+				i += 2
+				continue
+			}
+			if ch == ' ' || ch == '\t' {
+				break
+			}
+			pathBuf.WriteByte(ch)
+			i++
+		}
+	}
+	filePath := expandHomePath(strings.TrimSpace(pathBuf.String()))
+	instruction := strings.TrimSpace(s[i:])
+	return filePath, instruction
+}
+
+func readLocalTextFile(rawPath string, maxChars int) (content string, totalRunes int, truncated bool, err error) {
+	if strings.ContainsRune(rawPath, 0) {
+		return "", 0, false, fmt.Errorf("ruta inválida")
+	}
+	cleanPath := filepath.Clean(rawPath)
+	info, err := os.Stat(cleanPath)
+	if err != nil {
+		return "", 0, false, fmt.Errorf("no se pudo acceder a %q: %w", cleanPath, err)
+	}
+	if info.IsDir() {
+		return "", 0, false, fmt.Errorf("la ruta %q es una carpeta, no un archivo", cleanPath)
+	}
+	f, err := os.Open(cleanPath)
+	if err != nil {
+		return "", 0, false, fmt.Errorf("no se pudo abrir %q: %w", cleanPath, err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxFileReadBytes))
+	if err != nil {
+		return "", 0, false, fmt.Errorf("error leyendo %q: %w", cleanPath, err)
+	}
+	if len(data) == 0 {
+		return "", 0, false, fmt.Errorf("el archivo %q está vacío", cleanPath)
+	}
+	sample := data
+	if len(sample) > 4096 {
+		sample = sample[:4096]
+	}
+	if bytes.IndexByte(sample, 0) != -1 {
+		return "", 0, false, fmt.Errorf("el archivo parece binario; solo se admiten archivos de texto plano")
+	}
+	text := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(string(data), "\r\n", "\n"), "\r", "\n"))
+	if text == "" {
+		return "", 0, false, fmt.Errorf("el archivo %q no contiene texto legible", cleanPath)
+	}
+	runes := []rune(text)
+	totalRunes = len(runes)
+	if info.Size() > maxFileReadBytes {
+		truncated = true
+	}
+	if maxChars > 0 && len(runes) > maxChars {
+		text = string(runes[:maxChars]) + "…"
+		truncated = true
+	}
+	return text, totalRunes, truncated, nil
+}
+
+var (
+	reCodeFence     = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_+-]+)?\\s*\\n(.*?)```")
+	reInlineHTTPURL = regexp.MustCompile(`https?://\S+`)
+	urlIntentVerbs  = []string{
+		"lee ", "leer ", "leeme ", "léeme ",
+		"resume ", "resumir ", "resumeme ", "resúmeme ",
+		"abre ", "abrir ", "consulta ", "consultar ",
+		"explica ", "explicar ", "revisa ", "revisar ",
+		"mira ", "analiza ", "analizar ",
+	}
+)
+
+func extractFirstCodeBlock(text string) string {
+	m := reCodeFence.FindStringSubmatch(text)
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(m[1]) + "\n"
+}
+
+func extractDirectURLIntent(prompt string) (targetURL, question string, ok bool) {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" {
+		return "", "", false
+	}
+	loc := reInlineHTTPURL.FindStringIndex(trimmed)
+	if loc == nil {
+		return "", "", false
+	}
+	rawURL := strings.TrimRight(trimmed[loc[0]:loc[1]], ".,;:!?)>]\"'")
+	if rawURL == "" {
+		return "", "", false
+	}
+	isBareURL := rawURL == strings.TrimRight(trimmed, ".,;:!?)>]\"'")
+	lower := strings.ToLower(trimmed)
+	hasVerb := false
+	for _, v := range urlIntentVerbs {
+		if strings.HasPrefix(lower, v) {
+			hasVerb = true
+			break
+		}
+	}
+	if !isBareURL && !hasVerb {
+		return "", "", false
+	}
+	extra := strings.TrimSpace(trimmed[:loc[0]] + " " + trimmed[loc[1]:])
+	if isBareURL || extra == "" {
+		extra = "Resume los datos principales de esta página en español."
+	}
+	return rawURL, extra, true
+}
+
+func hasMorePending(tasks []planner.Task) bool {
+	for _, t := range tasks {
+		if t.Status != "ok" {
+			return true
+		}
+	}
+	return false
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func truncateOneLine(s string, maxRunes int) string {
+	one := strings.Join(strings.Fields(s), " ")
+	runes := []rune(one)
+	if len(runes) <= maxRunes {
+		return one
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func cloneConfig(src *config.Config) config.Config {
+	cp := *src
+	if src.Profiles != nil {
+		cp.Profiles = make(map[string]config.Profile, len(src.Profiles))
+		for k, v := range src.Profiles {
+			cp.Profiles[k] = v
+		}
+	}
+	if src.SandboxAllowedExt != nil {
+		cp.SandboxAllowedExt = append([]string(nil), src.SandboxAllowedExt...)
+	}
+	return cp
+}

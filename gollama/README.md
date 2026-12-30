@@ -19,11 +19,14 @@ Edita `gollama/.env` (o copia `.env.example` a `.env`) para ajustar URL, modelo,
 ## 3. Ejecuta GoLlama
 
 ```bash
-# Consola (CLI) - inicia en el perfil de .env (charla)
+# Nueva interfaz TUI ligera y portable (Linux y Windows, sin dependencias extra, ratón + F1-F10)
+go run . -mode tui
+
+# Consola clásica (CLI) - inicia en el perfil de .env (charla)
 go run . -mode cli
 
 # Forzar perfil o archivo .env distinto
-go run . -mode cli -profile programador
+go run . -mode tui -profile programador
 go run . -mode cli -env otro-modelo.env
 
 # Web (http://localhost:8081)

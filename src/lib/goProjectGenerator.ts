@@ -13,6 +13,10 @@ import readmeRaw from '../../gollama/README.md?raw';
 import websearchGoRaw from '../../gollama/internal/websearch/search.go?raw';
 import sandboxGoRaw from '../../gollama/internal/sandbox/runner.go?raw';
 import plannerGoRaw from '../../gollama/internal/planner/plan.go?raw';
+import tuiPkgGoRaw from '../../gollama/internal/tui/tui.go?raw';
+import tuiKeysGoRaw from '../../gollama/internal/tui/keys.go?raw';
+import tuiUnixGoRaw from '../../gollama/internal/tui/term_unix.go?raw';
+import tuiWinGoRaw from '../../gollama/internal/tui/term_windows.go?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
   moduleName: 'github.com/usuario/gollama',
@@ -1214,6 +1218,30 @@ export function generateGoProject(
       language: 'go',
       description: 'CLI con /ayuda, /herramientas (ahorro de tokens), /perfil, /buscar, /web y memoria con [s/N].',
       content: tuiGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+    {
+      path: 'internal/tui/tui.go',
+      language: 'go',
+      description: 'Interfaz TUI ligera en Go puro con botones clicables, atajos F1-F10, paneles y confirmación inline.',
+      content: tuiPkgGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+    {
+      path: 'internal/tui/keys.go',
+      language: 'go',
+      description: 'Decodificador ANSI/VT sin dependencias para teclas, F1-F10, flechas y ratón SGR.',
+      content: tuiKeysGoRaw,
+    },
+    {
+      path: 'internal/tui/term_unix.go',
+      language: 'go',
+      description: 'Control de terminal en modo raw, pantalla alternativa y ratón SGR para Linux/macOS.',
+      content: tuiUnixGoRaw,
+    },
+    {
+      path: 'internal/tui/term_windows.go',
+      language: 'go',
+      description: 'Control de consola VT y ratón SGR usando kernel32.dll sin dependencias para Windows.',
+      content: tuiWinGoRaw,
     },
   ];
 

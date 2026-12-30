@@ -19,6 +19,7 @@ import (
 	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/server"
 	"github.com/usuario/gollama/internal/store"
+	"github.com/usuario/gollama/internal/tui"
 )
 
 //go:embed web/*
@@ -26,7 +27,7 @@ var embeddedWeb embed.FS
 
 func main() {
 	envFile := flag.String("env", ".env", "Ruta al archivo .env de configuración")
-	modeFlag := flag.String("mode", "", "Modo de ejecución: web, cli o both")
+	modeFlag := flag.String("mode", "", "Modo de ejecución: web, cli, tui o both")
 	addrFlag := flag.String("addr", "", "Dirección HTTP del servidor web")
 	llamaURLFlag := flag.String("llama-url", "", "URL base de llama-server")
 	profileFlag := flag.String("profile", "", "Perfil inicial: charla, programador o agente")
@@ -100,6 +101,13 @@ func main() {
 	if cfg.Mode == "cli" || cfg.Mode == "both" {
 		if err := cli.Run(ctx, &cfg, client, mem); err != nil {
 			log.Fatalf("error en CLI: %v", err)
+		}
+		stop()
+	}
+
+	if cfg.Mode == "tui" {
+		if err := tui.Run(ctx, &cfg, client, mem); err != nil {
+			log.Fatalf("error en TUI: %v", err)
 		}
 		stop()
 	}
