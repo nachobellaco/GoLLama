@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -923,6 +925,8 @@ func (a *app) executeAction(action string) {
 		}
 		a.logEvent("LOG_CLEAR", "registro limpiado por el usuario")
 		a.addLog(msgOK, "Log de eventos limpiado.")
+	case "export_chat":
+		a.exportChat()
 	case "toggle_help":
 		a.panelScroll = 0
 		if a.panel == panelHelp {
@@ -1015,6 +1019,10 @@ func (a *app) handleSubmit(prompt string) {
 
 	case prompt == "/log limpiar" || prompt == "/logs limpiar" || prompt == "/log clear":
 		a.executeAction("log_clear")
+		return
+
+	case prompt == "/exportar" || prompt == "/export" || prompt == "/guardar_chat":
+		a.exportChat()
 		return
 
 	case prompt == "/ctx" || prompt == "/tokens":
@@ -2301,6 +2309,7 @@ func (a *app) buttonDefs() []btnDef {
 		{label: " F7 Memoria ", action: "toggle_memory", active: a.panel == panelMemory},
 		{label: " F8 Ayuda ", action: "toggle_help", active: a.panel == panelHelp},
 		{label: " Log ", action: "toggle_log", active: a.panel == panelLog},
+		{label: " Exportar ", action: "export_chat", active: false},
 		{label: " F9 Limpiar ", action: "clear_chat", active: false},
 		{label: " F10 Salir ", action: "quit", active: false},
 	}
@@ -2605,15 +2614,19 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 		if linesDrawn < height {
 			rowNum := startRow + linesDrawn
 			out.WriteString(ansiBgPanel + " ")
-			b1 := " [Limpiar log (/log limpiar)] "
-			b2 := " [Esc: Cerrar] "
+			b1 := " [Limpiar log] "
+			b2 := " [Exportar chat] "
+			b3 := " [Esc: Cerrar] "
 			x := 2
 			out.WriteString(ansiBgBtnNo + ansiFgWhite + b1 + ansiReset + ansiBgPanel + " ")
 			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + utf8.RuneCountInString(b1) - 1, y: rowNum, action: "log_clear"})
 			x += utf8.RuneCountInString(b1) + 1
-			out.WriteString(ansiBgBtn + ansiFgWhite + b2 + ansiReset + ansiBgPanel)
-			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + utf8.RuneCountInString(b2) - 1, y: rowNum, action: "close_panel"})
-			x += utf8.RuneCountInString(b2)
+			out.WriteString(ansiBgBtnYes + ansiFgWhite + b2 + ansiReset + ansiBgPanel + " ")
+			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + utf8.RuneCountInString(b2) - 1, y: rowNum, action: "export_chat"})
+			x += utf8.RuneCountInString(b2) + 1
+			out.WriteString(ansiBgBtn + ansiFgWhite + b3 + ansiReset + ansiBgPanel)
+			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + utf8.RuneCountInString(b3) - 1, y: rowNum, action: "close_panel"})
+			x += utf8.RuneCountInString(b3)
 			out.WriteString(strings.Repeat(" ", max(0, width-x+1)) + ansiReset + "\r\n")
 			linesDrawn++
 		}
@@ -2624,7 +2637,7 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			text  string
 		}
 		rawHelp := []helpRow{
-			{ansiFgMuted, "Botones: F1 Perfil · F2 3Modelos · F3 Herram · F4 Sandbox · F5 Plan · F6 Ejecutar · F7 Memoria · F8 Ayuda · Log · F9 Limpiar · F10 Salir"},
+			{ansiFgMuted, "Botones: F1 Perfil · F2 3Modelos · F3 Herram · F4 Sandbox · F5 Plan · F6 Ejecutar · F7 Memoria · F8 Ayuda · Log · Exportar · F9 Limpiar · F10 Salir"},
 			{ansiFgMuted, "Barra CTX superior: baja en cada respuesta/herramienta. Rueda o PgUp/PgDn para bajar por toda esta ayuda."},
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "WEB Y ARCHIVOS"},
@@ -2649,6 +2662,7 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgWhite, "/herramientas on|off <1-4|todas>  |  Ej: /herramientas off 3"},
 			{ansiFgWhite, "/ctx [n] -> ver o fijar límite CTX  |  Ej: /ctx 8192"},
 			{ansiFgWhite, "/log | /log limpiar -> ver eventos  |  Ej: /log"},
+			{ansiFgWhite, "/exportar -> guarda chat+log y copia  |  Ej: /exportar (o botón Exportar)"},
 			{ansiFgWhite, "/perfil <modo> -> charla/programador/agente  |  Ej: /perfil programador"},
 			{ansiFgWhite, "/models -> listar modelos del server  |  Ej: /models"},
 			{ansiFgWhite, "/recargar -> releer .env sin reiniciar  |  Ej: /recargar"},
@@ -2685,6 +2699,132 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 		out.WriteString(ansiBgPanel + strings.Repeat(" ", width) + ansiReset + "\r\n")
 		linesDrawn++
 	}
+}
+
+func (a *app) exportChat() {
+	now := time.Now()
+	p := a.cfg.ActiveProfile()
+	m3State := "OFF"
+	if a.cfg.MultiModelEnabled && a.cfg.EmbedEnabled {
+		m3State = "ON"
+	} else if a.cfg.MultiModelEnabled || a.cfg.EmbedEnabled {
+		m3State = "PARCIAL"
+	}
+	sbState := "OFF"
+	if a.cfg.SandboxEnabled {
+		sbState = "ON"
+	}
+	rem := max(0, a.ctxBudget-a.ctxUsed)
+
+	var sb strings.Builder
+	sb.WriteString("=== EXPORTACIÓN DE GOLLAMA TUI ===\n")
+	fmt.Fprintf(&sb, "Fecha: %s\n", now.Format("2006-01-02 15:04:05"))
+	fmt.Fprintf(&sb, "Perfil: %s (%s)\n", p.Label, a.cfg.ResolveProfileURL(p.Name))
+	fmt.Fprintf(&sb, "3 Modelos: %s (Multi=%v, Embed=%v)\n", m3State, a.cfg.MultiModelEnabled, a.cfg.EmbedEnabled)
+	fmt.Fprintf(&sb, "Sandbox: %s (%s)\n", sbState, a.cfg.SandboxDir)
+	fmt.Fprintf(&sb, "Herramientas activas: %d/4\n", p.ActiveToolsCount())
+	fmt.Fprintf(&sb, "Contexto: %d/%d tok disp. (usados: %d · últ. iter.: %d · sesión: %d)\n",
+		rem, a.ctxBudget, a.ctxUsed, a.lastTurnTokens, a.sessionTokens)
+	sb.WriteString("\n=== CONVERSACIÓN ===\n")
+	if len(a.messages) == 0 {
+		sb.WriteString("(sin mensajes todavía)\n")
+	} else {
+		for _, m := range a.messages {
+			fmt.Fprintf(&sb, "%s%s\n", m.prefix, m.text)
+		}
+	}
+
+	if a.evLog != nil {
+		entries := a.evLog.Entries()
+		if len(entries) > 0 {
+			start := 0
+			if len(entries) > 80 {
+				start = len(entries) - 80
+			}
+			fmt.Fprintf(&sb, "\n=== LOG DE EVENTOS (últimos %d de %d) ===\n", len(entries)-start, len(entries))
+			for _, e := range entries[start:] {
+				sb.WriteString(e)
+				sb.WriteString("\n")
+			}
+		}
+	}
+
+	dataDir := a.cfg.DataDir
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = "data"
+	}
+	exportDir := filepath.Join(dataDir, "exports")
+	if err := os.MkdirAll(exportDir, 0o755); err != nil {
+		a.logEvent("ERROR", fmt.Sprintf("export mkdir: %v", err))
+		a.panel = panelNone
+		a.addLog(msgError, fmt.Sprintf("No se pudo crear %s: %v", exportDir, err))
+		return
+	}
+
+	report := sb.String()
+	stampName := fmt.Sprintf("chat-%s.txt", now.Format("20060102-150405"))
+	fullPath := filepath.Join(exportDir, stampName)
+	latestPath := filepath.Join(exportDir, "ultimo_chat.txt")
+	if err := os.WriteFile(fullPath, []byte(report), 0o644); err != nil {
+		a.logEvent("ERROR", fmt.Sprintf("export write: %v", err))
+		a.panel = panelNone
+		a.addLog(msgError, fmt.Sprintf("No se pudo guardar el chat: %v", err))
+		return
+	}
+	_ = os.WriteFile(latestPath, []byte(report), 0o644)
+
+	absPath := fullPath
+	if pAbs, err := filepath.Abs(fullPath); err == nil {
+		absPath = pAbs
+	}
+
+	clipNote := ""
+	if tool, ok := copyToClipboard(report); ok {
+		clipNote = fmt.Sprintf(" · también copiado al portapapeles (%s)", tool)
+	}
+
+	a.logEvent("EXPORT_CHAT", fmt.Sprintf("archivo=%s msgs=%d bytes=%d clip=%v", absPath, len(a.messages), len(report), clipNote != ""))
+	a.panel = panelNone
+	a.scrollLines = 0
+	a.addLog(msgOK, fmt.Sprintf("Chat exportado (%d mensajes) en: %s (copia rápida: %s)%s", len(a.messages), absPath, latestPath, clipNote))
+}
+
+func copyToClipboard(text string) (string, bool) {
+	type clipCmd struct {
+		name string
+		args []string
+	}
+	var candidates []clipCmd
+	switch runtime.GOOS {
+	case "windows":
+		candidates = []clipCmd{
+			{name: "powershell", args: []string{"-NoProfile", "-Command", "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"}},
+			{name: "clip"},
+		}
+	case "darwin":
+		candidates = []clipCmd{{name: "pbcopy"}}
+	default:
+		candidates = []clipCmd{
+			{name: "wl-copy"},
+			{name: "xclip", args: []string{"-selection", "clipboard"}},
+			{name: "xsel", args: []string{"--clipboard", "--input"}},
+		}
+	}
+	for _, c := range candidates {
+		path, err := exec.LookPath(c.name)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		cmd := exec.CommandContext(ctx, path, c.args...)
+		cmd.Stdin = strings.NewReader(text)
+		err = cmd.Run()
+		cancel()
+		if err == nil {
+			return c.name, true
+		}
+	}
+	return "", false
 }
 
 // --- Utilidades compartidas de formato, archivos e intención de URL ---
