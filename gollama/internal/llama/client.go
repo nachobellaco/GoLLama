@@ -259,6 +259,42 @@ func (c *Client) Health(ctx context.Context) error {
 	return nil
 }
 
+// ContextSize consulta /props en llama-server para detectar el tamaño real de contexto (n_ctx).
+func (c *Client) ContextSize(ctx context.Context) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/props", nil)
+	if err != nil {
+		return 0, err
+	}
+	c.applyAuth(req)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return 0, fmt.Errorf("llama-server respondió estado %d en /props", resp.StatusCode)
+	}
+
+	var payload struct {
+		DefaultGenerationSettings struct {
+			NCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+		NCtx int `json:"n_ctx"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&payload); err != nil {
+		return 0, err
+	}
+	if payload.DefaultGenerationSettings.NCtx > 0 {
+		return payload.DefaultGenerationSettings.NCtx, nil
+	}
+	if payload.NCtx > 0 {
+		return payload.NCtx, nil
+	}
+	return 0, fmt.Errorf("no se encontró n_ctx en /props")
+}
+
 // Embed solicita vectores de embeddings compatibles con OpenAI (/v1/embeddings), p. ej. nomic-embed-text.
 func (c *Client) Embed(ctx context.Context, model string, texts []string) ([][]float64, error) {
 	if len(texts) == 0 {
