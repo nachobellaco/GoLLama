@@ -334,7 +334,7 @@ func buildFromEnv(envFile string, loaded bool) Config {
 	return Config{
 		EnvFile:               envFile,
 		EnvLoaded:             loaded,
-		Mode:                  envOr("GOLLAMA_MODE", "both"),
+		Mode:                  envOr("GOLLAMA_MODE", "tui"),
 		ServerAddr:            envOr("GOLLAMA_ADDR", ":8081"),
 		LlamaURL:              strings.TrimRight(envOr("LLAMA_URL", "http://127.0.0.1:8080"), "/"),
 		LlamaCodeURL:          strings.TrimRight(envOr("LLAMA_CODE_URL", "http://127.0.0.1:8082"), "/"),

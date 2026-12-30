@@ -1,10 +1,7 @@
 import { GeneratedFile, GoProjectConfig } from '../types';
 import memoryGoRaw from '../../gollama/internal/memory/memory.go?raw';
 import clientGoRaw from '../../gollama/internal/llama/client.go?raw';
-import tuiGoRaw from '../../gollama/internal/cli/tui.go?raw';
-import handlersGoRaw from '../../gollama/internal/server/handlers.go?raw';
 import mainGoRaw from '../../gollama/main.go?raw';
-import webHtmlRaw from '../../gollama/web/index.html?raw';
 import configGoRaw from '../../gollama/internal/config/config.go?raw';
 import dotenvGoRaw from '../../gollama/internal/config/dotenv.go?raw';
 import envRaw from '../../gollama/.env?raw';
@@ -18,6 +15,9 @@ import tuiKeysGoRaw from '../../gollama/internal/tui/keys.go?raw';
 import tuiUnixGoRaw from '../../gollama/internal/tui/term_unix.go?raw';
 import tuiWinGoRaw from '../../gollama/internal/tui/term_windows.go?raw';
 import tuiEventLogGoRaw from '../../gollama/internal/tui/eventlog.go?raw';
+import tuiSessionsGoRaw from '../../gollama/internal/tui/sessions.go?raw';
+import tuiSandboxPanelGoRaw from '../../gollama/internal/tui/sandbox_panel.go?raw';
+import tuiFeaturesGoRaw from '../../gollama/internal/tui/features.go?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
   moduleName: 'github.com/usuario/gollama',
@@ -1028,18 +1028,12 @@ function generateEmbeddedWebHtml(): string {
 }
 
 function generateMakefile(config: GoProjectConfig): string {
-  return `.PHONY: run run-web run-cli build llama clean
+  return `.PHONY: run build llama clean
 
 BINARY := gollama
 
 run:
-\tgo run . -mode ${config.mode} -addr :${config.serverPort} -llama-url ${config.llamaUrl}
-
-run-web:
-\tgo run . -mode web -addr :${config.serverPort} -llama-url ${config.llamaUrl}
-
-run-cli:
-\tgo run . -mode cli -llama-url ${config.llamaUrl}
+\tgo run . -llama-url ${config.llamaUrl}
 
 build:
 \tgo build -trimpath -ldflags="-s -w" -o bin/$(BINARY) .
@@ -1063,10 +1057,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /gollama .
 FROM alpine:3.20
 WORKDIR /app
 COPY --from=builder /gollama /usr/local/bin/gollama
-ENV GOLLAMA_MODE=web
-ENV GOLLAMA_ADDR=:${config.serverPort}
+ENV GOLLAMA_MODE=tui
 ENV LLAMA_URL=http://host.docker.internal:8080
-EXPOSE ${config.serverPort}
 ENTRYPOINT ["gollama"]
 `;
 }
@@ -1134,7 +1126,7 @@ export function generateGoProject(
     {
       path: 'main.go',
       language: 'go',
-      description: 'Punto de entrada con flags CLI, memoria de errores, servidor HTTP embebido y apagado limpio.',
+      description: 'Punto de entrada único para GoLlama TUI (Linux y Windows, sin modos CLI/Web).',
       content: mainGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
     {
@@ -1142,7 +1134,7 @@ export function generateGoProject(
       language: 'env',
       description: 'Ajustes de llama-server y perfiles independientes (charla, programador, agente).',
       content: envRaw
-        .replace('GOLLAMA_MODE=both', `GOLLAMA_MODE=${config.mode}`)
+        .replace('GOLLAMA_MODE=both', 'GOLLAMA_MODE=tui')
         .replace('GOLLAMA_ADDR=:8081', `GOLLAMA_ADDR=:${config.serverPort}`)
         .replace('LLAMA_URL=http://127.0.0.1:8080', `LLAMA_URL=${config.llamaUrl}`),
     },
@@ -1195,32 +1187,6 @@ export function generateGoProject(
       content: plannerGoRaw,
     },
     {
-      path: 'internal/store/history.go',
-      language: 'go',
-      description: config.enablePersistence
-        ? 'Almacén concurrente de conversaciones con persistencia atómica en JSON.'
-        : 'Almacén concurrente de conversaciones en memoria.',
-      content: generateStoreGo(config),
-    },
-    {
-      path: 'internal/server/handlers.go',
-      language: 'go',
-      description: 'Rutas REST + SSE, perfiles, /api/tools, búsqueda web /api/web/* y memoria con confirmación obligatoria.',
-      content: handlersGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
-    },
-    {
-      path: 'web/index.html',
-      language: 'html',
-      description: 'Interfaz web embebida con menú de herramientas, guía de comandos, perfiles y confirmación.',
-      content: webHtmlRaw,
-    },
-    {
-      path: 'internal/cli/tui.go',
-      language: 'go',
-      description: 'CLI con /ayuda, /herramientas (ahorro de tokens), /perfil, /buscar, /web y memoria con [s/N].',
-      content: tuiGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
-    },
-    {
       path: 'internal/tui/tui.go',
       language: 'go',
       description: 'Interfaz TUI ligera en Go puro con botones clicables, atajos F1-F10, paneles y confirmación inline.',
@@ -1249,6 +1215,24 @@ export function generateGoProject(
       language: 'go',
       description: 'Registro persistente de eventos (data/events.log) con búfer en memoria para el panel /log.',
       content: tuiEventLogGoRaw,
+    },
+    {
+      path: 'internal/tui/sessions.go',
+      language: 'go',
+      description: 'Sesiones guardadas y reanudables (data/sessions/) con panel clicable.',
+      content: tuiSessionsGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+    {
+      path: 'internal/tui/sandbox_panel.go',
+      language: 'go',
+      description: 'Explorador de scripts en sandbox con revisión, mejora, vista diff, respaldo .bak y deshacer.',
+      content: tuiSandboxPanelGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+    {
+      path: 'internal/tui/features.go',
+      language: 'go',
+      description: 'Contadores CTX independientes M1/M2, compactación automática/manual, ajustes en vivo y prompts rápidos.',
+      content: tuiFeaturesGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
   ];
 

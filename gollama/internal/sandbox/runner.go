@@ -153,6 +153,198 @@ func WriteSafeScript(safeRoot, relName, content string, allowedExts []string) (s
 	return target, nil
 }
 
+// ScriptInfo describe un archivo permitido dentro del sandbox.
+type ScriptInfo struct {
+	RelPath   string
+	Size      int64
+	ModTime   time.Time
+	HasBackup bool
+}
+
+// ListScripts lista los scripts con extensión permitida dentro de safeRoot (ignora archivos .bak y carpetas ocultas).
+func ListScripts(safeRoot string, allowedExts []string) ([]ScriptInfo, error) {
+	resolvedRoot, err := ResolveSafeRoot(safeRoot)
+	if err != nil {
+		return nil, err
+	}
+	var out []ScriptInfo
+	walkErr := filepath.WalkDir(resolvedRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != resolvedRoot && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".bak") {
+			return nil
+		}
+		if !isAllowedExt(path, allowedExts) {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return nil
+		}
+		rel, rErr := filepath.Rel(resolvedRoot, path)
+		if rErr != nil {
+			return nil
+		}
+		_, bakErr := os.Stat(path + ".bak")
+		out = append(out, ScriptInfo{
+			RelPath:   filepath.ToSlash(rel),
+			Size:      info.Size(),
+			ModTime:   info.ModTime(),
+			HasBackup: bakErr == nil,
+		})
+		return nil
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	return out, nil
+}
+
+// ReadSafeScript lee el contenido de un script validado dentro de safeRoot (máx 128 KB).
+func ReadSafeScript(safeRoot, rawScript string, allowedExts []string) (string, string, error) {
+	resolvedRoot, err := ResolveSafeRoot(safeRoot)
+	if err != nil {
+		return "", "", err
+	}
+	resolved, err := ValidateScriptPath(resolvedRoot, rawScript, allowedExts)
+	if err != nil {
+		return "", "", err
+	}
+	data, err := os.ReadFile(resolved)
+	if err != nil {
+		return "", "", err
+	}
+	if len(data) > 128*1024 {
+		data = data[:128*1024]
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolved)
+	if err != nil {
+		rel = rawScript
+	}
+	return filepath.ToSlash(rel), string(data), nil
+}
+
+// WriteSafeScriptWithBackup guarda un respaldo .bak si el script ya existe antes de sobrescribirlo.
+func WriteSafeScriptWithBackup(safeRoot, relName, content string, allowedExts []string) (writtenPath, backupPath string, err error) {
+	resolvedRoot, err := ResolveSafeRoot(safeRoot)
+	if err != nil {
+		return "", "", err
+	}
+	name := strings.TrimSpace(relName)
+	if name == "" || strings.ContainsRune(name, 0) || filepath.IsAbs(name) {
+		return "", "", errors.New("nombre de script inválido (usa ruta relativa)")
+	}
+	target := filepath.Clean(filepath.Join(resolvedRoot, name))
+	if !isStrictlyInside(resolvedRoot, target) {
+		return "", "", errors.New("bloqueado por seguridad: la ruta intenta salir del sandbox")
+	}
+	if !isAllowedExt(target, allowedExts) {
+		return "", "", fmt.Errorf("extensión %q no permitida", filepath.Ext(target))
+	}
+	if prev, rErr := os.ReadFile(target); rErr == nil {
+		bak := target + ".bak"
+		if bErr := os.WriteFile(bak, prev, 0o644); bErr == nil {
+			backupPath = bak
+		}
+	}
+	writtenPath, err = WriteSafeScript(resolvedRoot, relName, content, allowedExts)
+	if err != nil {
+		return "", backupPath, err
+	}
+	return writtenPath, backupPath, nil
+}
+
+// UndoSafeScript restaura el script desde su respaldo .bak dentro del sandbox.
+func UndoSafeScript(safeRoot, relName string, allowedExts []string) (string, error) {
+	resolvedRoot, err := ResolveSafeRoot(safeRoot)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := ValidateScriptPath(resolvedRoot, relName, allowedExts)
+	if err != nil {
+		return "", err
+	}
+	bakPath := resolved + ".bak"
+	prev, err := os.ReadFile(bakPath)
+	if err != nil {
+		return "", fmt.Errorf("no hay respaldo .bak disponible para %q", relName)
+	}
+	if err := os.WriteFile(resolved, prev, 0o644); err != nil {
+		return "", err
+	}
+	rel, rErr := filepath.Rel(resolvedRoot, resolved)
+	if rErr != nil {
+		rel = relName
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// BuildDiffSummary genera una vista compacta línea a línea (+ / -) y conteo de cambios.
+func BuildDiffSummary(oldText, newText string, maxLines int) (summary string, added, removed int) {
+	oldLines := splitNormLines(oldText)
+	newLines := splitNormLines(newText)
+	if maxLines <= 0 {
+		maxLines = 18
+	}
+	var diffLines []string
+	maxLen := len(oldLines)
+	if len(newLines) > maxLen {
+		maxLen = len(newLines)
+	}
+	// Mostrar líneas distintas por posición + contexto mínimo (suficiente y rápido en Go puro).
+	for i := 0; i < maxLen; i++ {
+		var o, n string
+		hasO := i < len(oldLines)
+		hasN := i < len(newLines)
+		if hasO {
+			o = oldLines[i]
+		}
+		if hasN {
+			n = newLines[i]
+		}
+		if hasO && hasN && o == n {
+			continue
+		}
+		if hasO {
+			removed++
+			if len(diffLines) < maxLines {
+				diffLines = append(diffLines, fmt.Sprintf("- L%d: %s", i+1, o))
+			}
+		}
+		if hasN {
+			added++
+			if len(diffLines) < maxLines {
+				diffLines = append(diffLines, fmt.Sprintf("+ L%d: %s", i+1, n))
+			}
+		}
+	}
+	if added == 0 && removed == 0 {
+		return "(sin cambios en el contenido)", 0, 0
+	}
+	extra := (added + removed) - len(diffLines)
+	if extra > 0 {
+		diffLines = append(diffLines, fmt.Sprintf("... (%d líneas cambiadas más)", extra))
+	}
+	return strings.Join(diffLines, "\n"), added, removed
+}
+
+func splitNormLines(s string) []string {
+	cleaned := strings.ReplaceAll(s, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	cleaned = strings.TrimRight(cleaned, "\n")
+	if cleaned == "" {
+		return nil
+	}
+	return strings.Split(cleaned, "\n")
+}
+
 // RunScript ejecuta un script permitido dentro de safeRoot usando exec.CommandContext (sin shell arbitrario).
 func RunScript(ctx context.Context, opts RunOptions) Result {
 	start := time.Now()

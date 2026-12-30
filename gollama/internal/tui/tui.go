@@ -16,7 +16,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/usuario/gollama/internal/cli"
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/memory"
@@ -70,8 +69,11 @@ const (
 	panelNone overlayKind = iota
 	panelModels
 	panelTools
+	panelSandbox
 	panelPlan
 	panelMemory
+	panelSessions
+	panelSettings
 	panelLog
 	panelHelp
 )
@@ -136,16 +138,17 @@ type portHealth struct {
 }
 
 type uiEvent struct {
-	kind    uiEventKind
-	msgKind msgKind
-	prefix  string
-	text    string
-	confirm *confirmRequest
-	status  string
-	history []llama.Message
-	tokens  int
-	health  *portHealth
-	err     error
+	kind      uiEventKind
+	msgKind   msgKind
+	prefix    string
+	text      string
+	confirm   *confirmRequest
+	status    string
+	history   []llama.Message
+	tokens    int
+	modelSlot string
+	health    *portHealth
+	err       error
 }
 
 type embedAdapter struct {
@@ -195,9 +198,14 @@ func (r *modelRouter) embedder(cfg *config.Config) memory.Embedder {
 }
 
 func (r *modelRouter) forRole(ctx context.Context, cfg *config.Config, role string, logFn func(msgKind, string)) (*llama.Client, string) {
+	c, url, _ := r.forRoleWithSlot(ctx, cfg, role, logFn)
+	return c, url
+}
+
+func (r *modelRouter) forRoleWithSlot(ctx context.Context, cfg *config.Config, role string, logFn func(msgKind, string)) (*llama.Client, string, string) {
 	targetURL := cfg.ResolveProfileURL(role)
 	if targetURL == r.primary.BaseURL() {
-		return r.primary, targetURL
+		return r.primary, targetURL, "M1"
 	}
 
 	var candidate *llama.Client
@@ -214,11 +222,11 @@ func (r *modelRouter) forRole(ctx context.Context, cfg *config.Config, role stri
 	cancel()
 	if err != nil {
 		if logFn != nil {
-			logFn(msgWarn, fmt.Sprintf("Multi-modelo: %s no responde; usando respaldo %s", targetURL, r.primary.BaseURL()))
+			logFn(msgWarn, fmt.Sprintf("Multi-modelo: %s no responde; respaldo automático a M1 (%s)", shortHostPort(targetURL), shortHostPort(r.primary.BaseURL())))
 		}
-		return r.primary, r.primary.BaseURL()
+		return r.primary, r.primary.BaseURL(), "M1"
 	}
-	return candidate, targetURL
+	return candidate, targetURL, "M2"
 }
 
 type app struct {
@@ -239,13 +247,21 @@ type app struct {
 	scrollLines   int // líneas desde el final (0 = pegado abajo)
 	panelScroll   int // desplazamiento vertical dentro de paneles largos (Ayuda, Memoria, Plan)
 	panel         overlayKind
-	cachedPlan    *planner.Plan
-	ctxBudget      int // presupuesto general de tokens de contexto (baja según el uso)
-	ctxUsed        int // tokens actualmente usados en el contexto activo
-	lastTurnTokens int // tokens drenados en la última iteración con el modelo
-	sessionTokens  int // total acumulado procesado en la sesión
-	health         portHealth
-	evLog          *eventLogger
+	cachedPlan       *planner.Plan
+	ctxM1            modelCTX // Modelo 1 general (LLAMA_URL) — independiente
+	ctxM2            modelCTX // Modelo 2 código (LLAMA_CODE_URL) — independiente (no incluye nomic-embed)
+	ctxBudget        int      // sincronizado con el modelo activo
+	ctxUsed          int      // sincronizado con el modelo activo
+	lastTurnTokens   int      // tokens drenados en la última iteración con el modelo
+	sessionTokens    int      // total acumulado procesado en la sesión
+	autoCompact        bool // compactar automáticamente al pasar del 75% del contexto
+	compactPrompted    bool // evitar avisos repetidos seguidos
+	pendingAutoCompact bool // disparar compactación justo al terminar el turno activo
+	currentSessionID   string
+	sandboxFiles     []sandbox.ScriptInfo
+	selectedScript   string
+	health           portHealth
+	evLog            *eventLogger
 
 	busy        bool
 	busyStatus  string
@@ -258,17 +274,15 @@ type app struct {
 	quitting bool
 }
 
-// Run inicia la interfaz TUI ligera en Go puro (Linux y Windows, con botones clicables y atajos F1-F10).
-// Si no hay terminal interactiva (stdin/stdout redirigidos), cae automáticamente al modo CLI.
+// Run inicia la interfaz TUI ligera en Go puro (Linux y Windows, botones clicables y atajos F1-F10).
 func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *memory.Store) error {
 	if !isInteractiveTTY() {
-		return cli.Run(ctx, cfg, client, mem)
+		return fmt.Errorf("GoLlama TUI requiere una terminal interactiva")
 	}
 
 	term, err := enterRawMode()
 	if err != nil {
-		fmt.Printf("No se pudo iniciar la TUI (%v); usando modo CLI.\n", err)
-		return cli.Run(ctx, cfg, client, mem)
+		return fmt.Errorf("no se pudo iniciar la TUI en modo raw: %w", err)
 	}
 	defer term.restore()
 	defer func() {
@@ -294,6 +308,8 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		width:      w,
 		height:     h,
 		cmdHistIdx: -1,
+		ctxM1:      modelCTX{budget: initialBudget},
+		ctxM2:      modelCTX{budget: initialBudget},
 		ctxBudget:  initialBudget,
 		health:     portHealth{primary: "?", code: "?", embed: "?"},
 		evLog:      evLog,
@@ -301,18 +317,19 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 		inputCh:    make(chan inputEvent, 256),
 	}
 	a.reloadPlan()
-	a.logEvent("APP_START", fmt.Sprintf("GoLlama TUI iniciado · perfil=%s · llama=%s · code=%s · embed=%s · ctx=%d · log=%s",
+	a.refreshSandboxScripts()
+	a.logEvent("APP_START", fmt.Sprintf("GoLlama TUI iniciado · perfil=%s · M1=%s · M2=%s · embed=%s · ctx=%d · log=%s",
 		cfg.ActiveProfile().Name, cfg.LlamaURL, cfg.LlamaCodeURL, cfg.EmbedURL, a.ctxBudget, evLog.Path()))
 
-	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo · conectado a %s · contexto inicial: %d tok · log: %s", cfg.LlamaURL, a.ctxBudget, evLog.Path()))
-	a.addLog(msgSystem, "Pulsa [F2 3Modelos] para activar los 3 modelos, [F8 Ayuda] para comandos con ejemplos o escribe /log para ver eventos.")
+	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo (modo único) · M1: %s (%d tok) · log: %s", cfg.LlamaURL, a.ctxM1.budget, evLog.Path()))
+	a.addLog(msgSystem, "Botones abajo: F2 3M · F4 Sandbox (explorar/revisar/mejorar) · Sesiones · Ajustes · Compactar · Log · Exportar.")
 	if planErr != nil {
 		a.logEvent("PLAN_WARN", planErr.Error())
 		a.addLog(msgWarn, fmt.Sprintf("No se pudo inicializar data/current_plan.json: %v", planErr))
 	}
 
-	// Detectar el n_ctx real de llama-server y salud de los 3 puertos en segundo plano.
-	go a.detectContextSizeAsync()
+	// Detectar n_ctx real de M1 y M2 por separado (nomic-embed-text no comparte CTX de chat) y salud de los 3 puertos.
+	go a.detectAllContextSizesAsync()
 	a.checkPortsAsync()
 
 	// Hilo dedicado para lectura de teclado y ratón (no bloquea el renderizado).
@@ -357,7 +374,10 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 	}
 
 	a.cancelActiveTask()
-	a.logEvent("APP_EXIT", fmt.Sprintf("Sesión cerrada · ctx_usado=%d/%d · sesión_tok=%d", a.ctxUsed, a.ctxBudget, a.sessionTokens))
+	if len(a.messages) > 0 {
+		_, _ = a.saveCurrentSession(true)
+	}
+	a.logEvent("APP_EXIT", fmt.Sprintf("Sesión cerrada · M1=%d/%d · M2=%d/%d · sesión_tok=%d", a.ctxM1.used, a.ctxM1.budget, a.ctxM2.used, a.ctxM2.budget, a.sessionTokens))
 	return nil
 }
 
@@ -487,34 +507,69 @@ func (a *app) handleUIEvent(ev uiEvent) {
 		a.history = ev.history
 	case evSetCtxBudget:
 		if ev.tokens > 0 {
-			a.ctxBudget = ev.tokens
-			a.logEvent("CTX_BUDGET", fmt.Sprintf("n_ctx detectado=%d tok", ev.tokens))
+			slot := ev.modelSlot
+			if slot == "" {
+				slot = "M1"
+			}
+			mc := a.ctxForSlot(slot)
+			mc.budget = ev.tokens
+			if slot == a.activeModelSlot() {
+				a.ctxBudget = ev.tokens
+			}
+			a.logEvent("CTX_BUDGET", fmt.Sprintf("slot=%s n_ctx=%d tok", slot, ev.tokens))
 		}
 	case evSetCtxUsed:
 		if ev.tokens >= 0 {
-			delta := ev.tokens - a.ctxUsed
+			slot := ev.modelSlot
+			if slot == "" {
+				slot = a.activeModelSlot()
+			}
+			mc := a.ctxForSlot(slot)
+			delta := ev.tokens - mc.used
 			if delta > 0 {
+				mc.last = delta
 				a.lastTurnTokens = delta
 				a.sessionTokens += delta
 			} else if ev.tokens > 0 {
+				mc.last = ev.tokens
 				a.lastTurnTokens = ev.tokens
 			}
-			a.ctxUsed = ev.tokens
-			rem := max(0, a.ctxBudget-a.ctxUsed)
-			a.logEvent("CTX_DRAIN", fmt.Sprintf("usados=%d restante=%d/%d delta=%+d", a.ctxUsed, rem, a.ctxBudget, delta))
+			mc.used = ev.tokens
+			if slot == a.activeModelSlot() {
+				a.ctxUsed = mc.used
+				a.ctxBudget = mc.budget
+			}
+			a.logEvent("CTX_DRAIN", fmt.Sprintf("slot=%s usados=%d restante=%d/%d delta=%+d", slot, mc.used, mc.remaining(), mc.budget, delta))
+			if mc.ratio() < 0.25 && len(a.history) >= 4 {
+				if a.autoCompact {
+					a.pendingAutoCompact = true
+				} else if !a.compactPrompted {
+					a.compactPrompted = true
+					a.addLog(msgWarn, fmt.Sprintf("Contexto %s al %.0f%% usado. Pulsa [Compactar] o usa /compactar para liberar tokens.", slot, (1-mc.ratio())*100))
+				}
+			} else if mc.ratio() >= 0.40 {
+				a.compactPrompted = false
+			}
 		}
 	case evAddTokens:
 		if ev.tokens > 0 {
-			a.ctxUsed += ev.tokens
+			slot := ev.modelSlot
+			if slot == "" {
+				slot = a.activeModelSlot()
+			}
+			mc := a.ctxForSlot(slot)
+			mc.used += ev.tokens
+			mc.last = ev.tokens
+			a.ctxUsed = mc.used
+			a.ctxBudget = mc.budget
 			a.lastTurnTokens = ev.tokens
 			a.sessionTokens += ev.tokens
-			rem := max(0, a.ctxBudget-a.ctxUsed)
-			a.logEvent("CTX_DRAIN", fmt.Sprintf("+%d tok -> usados=%d restante=%d/%d sesion=%d", ev.tokens, a.ctxUsed, rem, a.ctxBudget, a.sessionTokens))
+			a.logEvent("CTX_DRAIN", fmt.Sprintf("slot=%s +%d tok -> usados=%d restante=%d/%d sesion=%d", slot, ev.tokens, mc.used, mc.remaining(), mc.budget, a.sessionTokens))
 		}
 	case evPortHealth:
 		if ev.health != nil {
 			a.health = *ev.health
-			a.logEvent("PORT_HEALTH", fmt.Sprintf("general=%s codigo=%s embed=%s", ev.health.primary, ev.health.code, ev.health.embed))
+			a.logEvent("PORT_HEALTH", fmt.Sprintf("M1=%s M2=%s E=%s", ev.health.primary, ev.health.code, ev.health.embed))
 		}
 	case evReloadPlan:
 		a.reloadPlan()
@@ -523,10 +578,15 @@ func (a *app) handleUIEvent(ev uiEvent) {
 		a.busyStatus = ""
 		a.taskCancel = nil
 		if ev.err != nil {
+			a.pendingAutoCompact = false
 			a.logEvent("ERROR", ev.err.Error())
 			a.addLog(msgError, ev.err.Error())
 		}
 		a.reloadPlan()
+		if a.pendingAutoCompact && len(a.history) >= 4 {
+			a.pendingAutoCompact = false
+			a.startCompactContext("auto 75%")
+		}
 	}
 }
 
@@ -871,6 +931,14 @@ func (a *app) executeAction(action string) {
 		a.logEvent("TOOL_TOGGLE", "todas=OFF")
 		a.addLog(msgOK, "Todas las herramientas desactivadas.")
 	case "toggle_sandbox":
+		a.panelScroll = 0
+		a.refreshSandboxScripts()
+		if a.panel == panelSandbox {
+			a.panel = panelNone
+		} else {
+			a.panel = panelSandbox
+		}
+	case "sandbox_toggle_switch":
 		if a.cfg.SandboxEnabled {
 			a.cfg.SandboxEnabled = false
 			a.logEvent("SANDBOX_TOGGLE", "OFF")
@@ -884,9 +952,47 @@ func (a *app) executeAction(action string) {
 			}
 			a.cfg.SandboxDir = resolved
 			a.cfg.SandboxEnabled = true
+			a.refreshSandboxScripts()
 			a.logEvent("SANDBOX_TOGGLE", "ON dir="+resolved)
 			a.addLog(msgOK, fmt.Sprintf("Sandbox ACTIVADO en %s", resolved))
 		}
+	case "sandbox_refresh":
+		a.refreshSandboxScripts()
+	case "toggle_sessions":
+		a.panelScroll = 0
+		if a.panel == panelSessions {
+			a.panel = panelNone
+		} else {
+			a.panel = panelSessions
+		}
+	case "session_save":
+		if _, err := a.saveCurrentSession(false); err != nil {
+			a.addLog(msgError, fmt.Sprintf("No se pudo guardar la sesión: %v", err))
+		}
+	case "session_new":
+		if len(a.messages) > 0 {
+			_, _ = a.saveCurrentSession(true)
+		}
+		a.currentSessionID = ""
+		a.history = nil
+		a.messages = nil
+		a.ctxM1.used = 0
+		a.ctxM2.used = 0
+		a.ctxUsed = 0
+		a.lastTurnTokens = 0
+		a.compactPrompted = false
+		a.panel = panelNone
+		a.addLog(msgOK, "Nueva sesión iniciada (la anterior quedó guardada en data/sessions/).")
+	case "toggle_settings":
+		a.panelScroll = 0
+		if a.panel == panelSettings {
+			a.panel = panelNone
+		} else {
+			a.panel = panelSettings
+		}
+	case "compact_now":
+		a.panel = panelNone
+		a.startCompactContext("manual")
 	case "toggle_plan":
 		a.panelScroll = 0
 		a.reloadPlan()
@@ -938,15 +1044,54 @@ func (a *app) executeAction(action string) {
 		a.panel = panelNone
 		a.panelScroll = 0
 	case "clear_chat":
+		if len(a.messages) > 0 {
+			_, _ = a.saveCurrentSession(true)
+		}
+		a.currentSessionID = ""
 		a.history = nil
 		a.messages = nil
 		a.scrollLines = 0
+		a.ctxM1.used = 0
+		a.ctxM2.used = 0
 		a.ctxUsed = 0
 		a.lastTurnTokens = 0
-		a.logEvent("CTX_RESET", fmt.Sprintf("vista y contexto reiniciados (budget=%d)", a.ctxBudget))
-		a.addLog(msgSystem, fmt.Sprintf("Vista y conversación reiniciadas · contexto disponible: %d/%d tok.", a.ctxBudget, a.ctxBudget))
+		a.compactPrompted = false
+		a.logEvent("CTX_RESET", fmt.Sprintf("vista y contexto reiniciados (M1=%d M2=%d)", a.ctxM1.budget, a.ctxM2.budget))
+		a.addLog(msgSystem, fmt.Sprintf("Vista reiniciada (guardada en Sesiones) · M1:%d/%d · M2:%d/%d tok.", a.ctxM1.budget, a.ctxM1.budget, a.ctxM2.budget, a.ctxM2.budget))
 	case "quit":
 		a.quitting = true
+	default:
+		switch {
+		case strings.HasPrefix(action, "sb_select:"):
+			a.selectedScript = strings.TrimPrefix(action, "sb_select:")
+		case strings.HasPrefix(action, "sb_run:"):
+			script := strings.TrimPrefix(action, "sb_run:")
+			if !a.cfg.SandboxEnabled {
+				a.executeAction("sandbox_toggle_switch")
+			}
+			a.panel = panelNone
+			a.startExecutionLoop(script)
+		case strings.HasPrefix(action, "sb_review:"):
+			a.startSandboxReviewOrImprove(strings.TrimPrefix(action, "sb_review:"), false)
+		case strings.HasPrefix(action, "sb_improve:"):
+			a.startSandboxReviewOrImprove(strings.TrimPrefix(action, "sb_improve:"), true)
+		case strings.HasPrefix(action, "sb_view:"):
+			a.handleSandboxView(strings.TrimPrefix(action, "sb_view:"))
+		case strings.HasPrefix(action, "sb_undo:"):
+			a.handleSandboxUndo(strings.TrimPrefix(action, "sb_undo:"))
+		case strings.HasPrefix(action, "session_load:"):
+			if err := a.loadSavedSession(strings.TrimPrefix(action, "session_load:")); err != nil {
+				a.addLog(msgError, fmt.Sprintf("No se pudo abrir sesión: %v", err))
+			}
+		case strings.HasPrefix(action, "session_del:"):
+			if err := a.deleteSavedSession(strings.TrimPrefix(action, "session_del:")); err != nil {
+				a.addLog(msgError, fmt.Sprintf("No se pudo borrar sesión: %v", err))
+			}
+		case strings.HasPrefix(action, "quick:"):
+			a.runQuickPrompt(strings.TrimPrefix(action, "quick:"))
+		default:
+			a.adjustSetting(action)
+		}
 	}
 }
 
@@ -1025,23 +1170,55 @@ func (a *app) handleSubmit(prompt string) {
 		a.exportChat()
 		return
 
+	case prompt == "/sesiones" || prompt == "/sessions" || prompt == "/historial":
+		a.panelScroll = 0
+		a.panel = panelSessions
+		return
+
+	case prompt == "/sesiones guardar" || prompt == "/guardar sesion" || prompt == "/guardar sesión":
+		_, _ = a.saveCurrentSession(false)
+		return
+
+	case prompt == "/ajustes" || prompt == "/config" || prompt == "/acciones":
+		a.panelScroll = 0
+		a.panel = panelSettings
+		return
+
+	case prompt == "/compactar" || prompt == "/compact":
+		a.startCompactContext("manual")
+		return
+
 	case prompt == "/ctx" || prompt == "/tokens":
-		rem := max(0, a.ctxBudget-a.ctxUsed)
-		a.addLog(msgSystem, fmt.Sprintf("Contexto: %d/%d tok disponibles (usados: %d · últ. iter.: %d · acumulado sesión: %d tok) · Usa /ctx <n> para cambiar el límite.",
-			rem, a.ctxBudget, a.ctxUsed, a.lastTurnTokens, a.sessionTokens))
+		a.addLog(msgSystem, fmt.Sprintf("Contexto independiente (Embed no cuenta aquí) — M1 (%s): %d/%d tok disp. (usados:%d) | M2 (%s): %d/%d tok disp. (usados:%d) | Sesión: %d tok",
+			shortHostPort(a.cfg.LlamaURL), a.ctxM1.remaining(), a.ctxM1.budget, a.ctxM1.used,
+			shortHostPort(a.cfg.LlamaCodeURL), a.ctxM2.remaining(), a.ctxM2.budget, a.ctxM2.used,
+			a.sessionTokens))
 		return
 
 	case strings.HasPrefix(prompt, "/ctx ") || strings.HasPrefix(prompt, "/tokens "):
 		raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/ctx "), "/tokens "))
-		n, err := strconv.Atoi(raw)
+		fields := strings.Fields(raw)
+		targetSlot := a.activeModelSlot()
+		valStr := raw
+		if len(fields) == 2 {
+			up := strings.ToUpper(fields[0])
+			if up == "M1" || up == "M2" {
+				targetSlot = up
+				valStr = fields[1]
+			}
+		}
+		n, err := strconv.Atoi(valStr)
 		if err != nil || n < 512 || n > 1048576 {
-			a.addLog(msgWarn, "Uso: /ctx <tamaño entre 512 y 1048576>  Ej: /ctx 8192")
+			a.addLog(msgWarn, "Uso: /ctx [M1|M2] <512..1048576>  Ej: /ctx M2 4096")
 			return
 		}
-		a.ctxBudget = n
-		rem := max(0, a.ctxBudget-a.ctxUsed)
-		a.logEvent("CTX_UPDATE", fmt.Sprintf("budget=%d restante=%d", a.ctxBudget, rem))
-		a.addLog(msgOK, fmt.Sprintf("Presupuesto de contexto fijado en %d tok (disponibles ahora: %d tok).", a.ctxBudget, rem))
+		mc := a.ctxForSlot(targetSlot)
+		mc.budget = n
+		if targetSlot == a.activeModelSlot() {
+			a.ctxBudget = n
+		}
+		a.logEvent("CTX_UPDATE", fmt.Sprintf("slot=%s budget=%d restante=%d", targetSlot, n, mc.remaining()))
+		a.addLog(msgOK, fmt.Sprintf("Límite CTX de %s fijado en %d tok (disponibles ahora: %d tok).", targetSlot, n, mc.remaining()))
 		return
 
 	case prompt == "/herramientas" || prompt == "/tools":
@@ -1056,19 +1233,25 @@ func (a *app) handleSubmit(prompt string) {
 
 	case prompt == "/reset":
 		a.history = nil
+		a.ctxM1.used = 0
+		a.ctxM2.used = 0
 		a.ctxUsed = 0
 		a.lastTurnTokens = 0
-		a.logEvent("CTX_RESET", fmt.Sprintf("historial reiniciado (budget=%d)", a.ctxBudget))
-		a.addLog(msgOK, fmt.Sprintf("Historial reiniciado · contexto disponible: %d/%d tok.", a.ctxBudget, a.ctxBudget))
+		a.compactPrompted = false
+		a.logEvent("CTX_RESET", fmt.Sprintf("historial reiniciado (M1=%d M2=%d)", a.ctxM1.budget, a.ctxM2.budget))
+		a.addLog(msgOK, fmt.Sprintf("Historial reiniciado · M1:%d/%d · M2:%d/%d tok.", a.ctxM1.budget, a.ctxM1.budget, a.ctxM2.budget, a.ctxM2.budget))
 		return
 
 	case prompt == "/restablecer":
 		a.cfg.ResetToCharlaDefaults()
 		a.history = nil
+		a.ctxM1.used = 0
+		a.ctxM2.used = 0
 		a.ctxUsed = 0
 		a.lastTurnTokens = 0
+		a.compactPrompted = false
 		a.logEvent("CONFIG_RESET", "restablecido a valores iniciales de charla")
-		a.addLog(msgOK, fmt.Sprintf("Ajustes restablecidos a charla · contexto disponible: %d/%d tok.", a.ctxBudget, a.ctxBudget))
+		a.addLog(msgOK, fmt.Sprintf("Ajustes restablecidos a charla · M1:%d/%d tok.", a.ctxM1.budget, a.ctxM1.budget))
 		return
 
 	case prompt == "/recargar":
@@ -1125,8 +1308,25 @@ func (a *app) handleSubmit(prompt string) {
 		a.checkPortsAsync()
 		return
 
-	case prompt == "/sandbox":
-		a.showSandboxStatus()
+	case prompt == "/sandbox" || prompt == "/sandbox ver":
+		a.refreshSandboxScripts()
+		a.panelScroll = 0
+		a.panel = panelSandbox
+		return
+
+	case strings.HasPrefix(prompt, "/sandbox revisar "):
+		target := strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox revisar "))
+		a.startSandboxReviewOrImprove(target, false)
+		return
+
+	case strings.HasPrefix(prompt, "/sandbox mejorar "):
+		target := strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox mejorar "))
+		a.startSandboxReviewOrImprove(target, true)
+		return
+
+	case strings.HasPrefix(prompt, "/sandbox deshacer "):
+		target := strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox deshacer "))
+		a.handleSandboxUndo(target)
 		return
 
 	case strings.HasPrefix(prompt, "/sandbox "):
@@ -1359,12 +1559,13 @@ func (a *app) checkPortsAsync() {
 			kind:   evPortHealth,
 			health: &portHealth{primary: pStatus, code: cStatus, embed: eStatus},
 		})
-		a.emitLog(msgSystem, fmt.Sprintf("3 Modelos [%s] · General %s (%s) · Código %s (%s) · Embed %s [%s] (%s)",
+		a.emitLog(msgSystem, fmt.Sprintf("3 Modelos [%s] · M1 %s (%s) · M2 %s (%s) · Embed %s [%s] (%s)",
 			mm,
 			a.cfg.LlamaURL, pStatus,
 			a.cfg.LlamaCodeURL, cStatus,
 			a.cfg.EmbedURL, em, eStatus,
 		))
+		a.detectAllContextSizesAsync()
 	}()
 }
 
@@ -1541,7 +1742,7 @@ func (a *app) startChatTurn(prompt string) {
 		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
 		reqMsgs = append(reqMsgs, historySnap...)
 
-		activeClient, targetLabel := a.router.forRole(workCtx, &cfgSnapshot, active.Name, a.emitLog)
+		activeClient, targetLabel, modelSlot := a.router.forRoleWithSlot(workCtx, &cfgSnapshot, active.Name, a.emitLog)
 		var tools []llama.Tool
 		if !forceNoTools {
 			t := active.Tools
@@ -1550,7 +1751,7 @@ func (a *app) startChatTurn(prompt string) {
 
 		start := time.Now()
 		for round := 0; round < 3; round++ {
-			a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Generando (%s @ %s)...", active.Name, shortHostPort(targetLabel))})
+			a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Generando (%s %s @ %s)...", modelSlot, active.Name, shortHostPort(targetLabel))})
 			a.emit(uiEvent{kind: evStartStream, prefix: "IA > "})
 
 			res, err := activeClient.ChatStream(workCtx, llama.ChatRequest{
@@ -1582,7 +1783,7 @@ func (a *app) startChatTurn(prompt string) {
 			if approx {
 				tilde = "~"
 			}
-			a.emit(uiEvent{kind: evSetCtxUsed, tokens: totalTok})
+			a.emit(uiEvent{kind: evSetCtxUsed, modelSlot: modelSlot, tokens: totalTok})
 
 			if len(res.ToolCalls) == 0 {
 				nextHistory := append(append([]llama.Message(nil), historySnap...), llama.Message{Role: "assistant", Content: res.Text})
@@ -1895,7 +2096,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 			if role == "" {
 				role = "agente"
 			}
-			roleClient, targetLabel := a.router.forRole(workCtx, &cfgSnapshot, role, a.emitLog)
+			roleClient, targetLabel, roleSlot := a.router.forRoleWithSlot(workCtx, &cfgSnapshot, role, a.emitLog)
 			roleProfile := cfgSnapshot.Profiles[role]
 			if roleProfile.Name == "" {
 				roleProfile = cfgSnapshot.ActiveProfile()
@@ -1983,7 +2184,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 							if dApprox {
 								dTilde = "~"
 							}
-							a.emit(uiEvent{kind: evAddTokens, tokens: dt})
+							a.emit(uiEvent{kind: evAddTokens, modelSlot: roleSlot, tokens: dt})
 							a.emit(uiEvent{kind: evEndStream, text: fmt.Sprintf("[diagnóstico · ent: %s%d · sal: %s%d · total: %s%d tok]", dTilde, dp, dTilde, dg, dTilde, dt)})
 						}
 						task.Status = "error"
@@ -2062,7 +2263,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 				if tApprox {
 					tTilde = "~"
 				}
-				a.emit(uiEvent{kind: evAddTokens, tokens: tt})
+				a.emit(uiEvent{kind: evAddTokens, modelSlot: roleSlot, tokens: tt})
 				a.emit(uiEvent{kind: evEndStream, text: fmt.Sprintf("[tarea #%d · %s · ent: %s%d · sal: %s%d · total: %s%d tok]", task.ID, role, tTilde, tp, tTilde, tg, tTilde, tt)})
 				task.Status = "ok"
 				task.Result = truncateOneLine(res.Text, 160)
@@ -2115,60 +2316,88 @@ func (a *app) render() {
 	var out strings.Builder
 	out.WriteString("\x1b[?25l\x1b[H") // ocultar cursor durante el dibujado
 
-	// 1. Fila 1: barra superior de estado (perfil, 3 modelos, sandbox, herramientas).
+	// 1. Fila 1: barra superior de estado + salud compacta M1 / M2 / Embed.
 	p := a.cfg.ActiveProfile()
-	m3State := "OFF"
-	if a.cfg.MultiModelEnabled && a.cfg.EmbedEnabled {
-		m3State = "ON"
-	} else if a.cfg.MultiModelEnabled || a.cfg.EmbedEnabled {
-		m3State = "PARC"
+	m1Dot := "M1:?"
+	if a.health.primary == "OK" {
+		m1Dot = "M1:OK"
+	} else if a.health.primary == "SIN RESPUESTA" {
+		m1Dot = "M1:ERR"
+	}
+	m2Dot := "M2:OFF"
+	if a.cfg.MultiModelEnabled {
+		if a.health.code == "OK" {
+			m2Dot = "M2:OK"
+		} else if a.health.code == "SIN RESPUESTA" {
+			m2Dot = "M2:ERR"
+		} else {
+			m2Dot = "M2:?"
+		}
+	}
+	eDot := "E:OFF"
+	if a.cfg.EmbedEnabled {
+		if a.health.embed == "OK" {
+			eDot = "E:OK"
+		} else if a.health.embed == "SIN RESPUESTA" {
+			eDot = "E:ERR"
+		} else {
+			eDot = "E:?"
+		}
 	}
 	sb := "OFF"
 	if a.cfg.SandboxEnabled {
 		sb = "ON"
 	}
-	headerText := fmt.Sprintf(" GoLlama TUI | %s (%s) | 3Modelos:%s | Sandbox:%s | Herram:%d/4",
-		p.Label, shortHostPort(a.cfg.ResolveProfileURL(p.Name)), m3State, sb, p.ActiveToolsCount())
+	headerText := fmt.Sprintf(" GoLlama TUI | %s | %s %s %s | SB:%s | H:%d/4",
+		p.Label, m1Dot, m2Dot, eDot, sb, p.ActiveToolsCount())
 	if a.busy && a.busyStatus != "" {
 		headerText += " | " + a.busyStatus
 	}
 	headerText = padOrTrim(headerText, w)
 	out.WriteString(ansiBgHeader + ansiBold + ansiFgCyan + headerText + ansiReset + "\r\n")
 
-	// 2. Fila 2: contador general de contexto con barra que se drena en cada iteración.
-	remaining := max(0, a.ctxBudget-a.ctxUsed)
-	ratio := 1.0
-	if a.ctxBudget > 0 {
-		ratio = float64(remaining) / float64(a.ctxBudget)
-	}
-	if ratio < 0 {
-		ratio = 0
-	}
-	if ratio > 1 {
-		ratio = 1
-	}
+	// 2. Fila 2: contadores de contexto INDEPENDIENTES para M1 y M2 (nomic-embed-text excluido).
+	slot := a.activeModelSlot()
+	activeMC := a.ctxForSlot(slot)
 	ctxColor := ansiFgGreen
-	if ratio < 0.15 {
+	if activeMC.ratio() < 0.15 {
 		ctxColor = ansiFgRed
-	} else if ratio < 0.40 {
+	} else if activeMC.ratio() < 0.40 {
 		ctxColor = ansiFgYellow
 	}
-	barWidth := 16
-	if w < 64 {
-		barWidth = 8
-	}
-	filled := int(ratio * float64(barWidth))
-	if remaining > 0 && filled == 0 {
-		filled = 1
-	}
-	bar := strings.Repeat("█", filled) + strings.Repeat("░", max(0, barWidth-filled))
-	ctxLine := fmt.Sprintf(" CTX [%s] %d/%d tok disp.", bar, remaining, a.ctxBudget)
-	if w >= 68 {
-		ctxLine += fmt.Sprintf(" (usados:%d", a.ctxUsed)
-		if a.lastTurnTokens > 0 {
-			ctxLine += fmt.Sprintf(" · últ:-%d", a.lastTurnTokens)
+	makeBar := func(mc *modelCTX, bw int) string {
+		r := mc.ratio()
+		fill := int(r * float64(bw))
+		if mc.remaining() > 0 && fill == 0 {
+			fill = 1
 		}
-		ctxLine += fmt.Sprintf(" · ses:%d)", a.sessionTokens)
+		return strings.Repeat("█", fill) + strings.Repeat("░", max(0, bw-fill))
+	}
+	var ctxLine string
+	if a.cfg.MultiModelEnabled && w >= 72 {
+		m1Mark, m2Mark := "", ""
+		if slot == "M1" {
+			m1Mark = "*"
+		} else {
+			m2Mark = "*"
+		}
+		ctxLine = fmt.Sprintf(" %sM1[%s]%d/%d | %sM2[%s]%d/%d | ses:%d",
+			m1Mark, makeBar(&a.ctxM1, 7), a.ctxM1.remaining(), a.ctxM1.budget,
+			m2Mark, makeBar(&a.ctxM2, 7), a.ctxM2.remaining(), a.ctxM2.budget,
+			a.sessionTokens)
+	} else {
+		bw := 14
+		if w < 64 {
+			bw = 7
+		}
+		ctxLine = fmt.Sprintf(" %s [%s] %d/%d tok disp.", slot, makeBar(activeMC, bw), activeMC.remaining(), activeMC.budget)
+		if w >= 66 {
+			ctxLine += fmt.Sprintf(" (us:%d", activeMC.used)
+			if activeMC.last > 0 {
+				ctxLine += fmt.Sprintf(" · últ:-%d", activeMC.last)
+			}
+			ctxLine += fmt.Sprintf(" · ses:%d)", a.sessionTokens)
+		}
 	}
 	ctxLine = padOrTrim(ctxLine, w)
 	out.WriteString(ansiBgPanel + ansiBold + ctxColor + ctxLine + ansiReset + "\r\n")
@@ -2303,13 +2532,16 @@ func (a *app) buttonDefs() []btnDef {
 		{label: " F1 Perfil ", action: "cycle_profile", active: false},
 		{label: m3Label, action: "toggle_multi", active: m3Active || a.panel == panelModels},
 		{label: " F3 Herram ", action: "toggle_tools", active: a.panel == panelTools},
-		{label: " F4 Sandbox ", action: "toggle_sandbox", active: a.cfg.SandboxEnabled},
+		{label: " F4 Sandbox ", action: "toggle_sandbox", active: a.cfg.SandboxEnabled || a.panel == panelSandbox},
 		{label: " F5 Plan ", action: "toggle_plan", active: a.panel == panelPlan},
 		{label: " F6 Ejecutar ", action: "run_plan", active: a.busy},
 		{label: " F7 Memoria ", action: "toggle_memory", active: a.panel == panelMemory},
-		{label: " F8 Ayuda ", action: "toggle_help", active: a.panel == panelHelp},
+		{label: " Sesiones ", action: "toggle_sessions", active: a.panel == panelSessions},
+		{label: " Ajustes ", action: "toggle_settings", active: a.panel == panelSettings},
+		{label: " Compactar ", action: "compact_now", active: false},
 		{label: " Log ", action: "toggle_log", active: a.panel == panelLog},
 		{label: " Exportar ", action: "export_chat", active: false},
+		{label: " F8 Ayuda ", action: "toggle_help", active: a.panel == panelHelp},
 		{label: " F9 Limpiar ", action: "clear_chat", active: false},
 		{label: " F10 Salir ", action: "quit", active: false},
 	}
@@ -2631,14 +2863,23 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			linesDrawn++
 		}
 
+	case panelSandbox:
+		a.renderSandboxPanel(out, width, height, startRow, writeLine, &linesDrawn)
+
+	case panelSessions:
+		a.renderSessionsPanel(out, width, height, startRow, writeLine, &linesDrawn)
+
+	case panelSettings:
+		a.renderSettingsPanel(out, width, height, startRow, writeLine, &linesDrawn)
+
 	case panelHelp:
 		type helpRow struct {
 			color string
 			text  string
 		}
 		rawHelp := []helpRow{
-			{ansiFgMuted, "Botones: F1 Perfil · F2 3Modelos · F3 Herram · F4 Sandbox · F5 Plan · F6 Ejecutar · F7 Memoria · F8 Ayuda · Log · Exportar · F9 Limpiar · F10 Salir"},
-			{ansiFgMuted, "Barra CTX superior: baja en cada respuesta/herramienta. Rueda o PgUp/PgDn para bajar por toda esta ayuda."},
+			{ansiFgMuted, "Botones: F1 Perfil · F2 3M · F3 Herram · F4 Sandbox · F5 Plan · F6 Ejecutar · F7 Memoria · Sesiones · Ajustes · Compactar · Log · Exportar · F8 Ayuda · F9 Limpiar · F10 Salir"},
+			{ansiFgMuted, "Barra superior: M1 y M2 llevan su propio CTX real (nomic-embed-text no comparte ventana de chat)."},
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "WEB Y ARCHIVOS"},
 			{ansiFgWhite, "/buscar <q> -> busca en internet  |  Ej: /buscar euro en dolares"},
@@ -2660,9 +2901,13 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiBold + ansiFgYellow, "HERRAMIENTAS, TOKENS, LOG Y PERFILES"},
 			{ansiFgWhite, "/herramientas -> panel ahorro tokens  |  Ej: /herramientas"},
 			{ansiFgWhite, "/herramientas on|off <1-4|todas>  |  Ej: /herramientas off 3"},
-			{ansiFgWhite, "/ctx [n] -> ver o fijar límite CTX  |  Ej: /ctx 8192"},
+			{ansiFgWhite, "/ctx [M1|M2] <n> -> CTX por modelo  |  Ej: /ctx M2 4096"},
+			{ansiFgWhite, "/compactar -> resumir turnos viejos  |  Ej: /compactar"},
+			{ansiFgWhite, "/sesiones -> guardar/reanudar chats  |  Ej: /sesiones"},
+			{ansiFgWhite, "/ajustes -> temp, maxtok, prompts clic  |  Ej: /ajustes"},
+			{ansiFgWhite, "/sandbox ver | revisar | mejorar | deshacer  |  Ej: /sandbox mejorar app.py"},
 			{ansiFgWhite, "/log | /log limpiar -> ver eventos  |  Ej: /log"},
-			{ansiFgWhite, "/exportar -> guarda chat+log y copia  |  Ej: /exportar (o botón Exportar)"},
+			{ansiFgWhite, "/exportar -> guarda chat+log y copia  |  Ej: /exportar"},
 			{ansiFgWhite, "/perfil <modo> -> charla/programador/agente  |  Ej: /perfil programador"},
 			{ansiFgWhite, "/models -> listar modelos del server  |  Ej: /models"},
 			{ansiFgWhite, "/recargar -> releer .env sin reiniciar  |  Ej: /recargar"},
@@ -2714,7 +2959,6 @@ func (a *app) exportChat() {
 	if a.cfg.SandboxEnabled {
 		sbState = "ON"
 	}
-	rem := max(0, a.ctxBudget-a.ctxUsed)
 
 	var sb strings.Builder
 	sb.WriteString("=== EXPORTACIÓN DE GOLLAMA TUI ===\n")
@@ -2723,8 +2967,11 @@ func (a *app) exportChat() {
 	fmt.Fprintf(&sb, "3 Modelos: %s (Multi=%v, Embed=%v)\n", m3State, a.cfg.MultiModelEnabled, a.cfg.EmbedEnabled)
 	fmt.Fprintf(&sb, "Sandbox: %s (%s)\n", sbState, a.cfg.SandboxDir)
 	fmt.Fprintf(&sb, "Herramientas activas: %d/4\n", p.ActiveToolsCount())
-	fmt.Fprintf(&sb, "Contexto: %d/%d tok disp. (usados: %d · últ. iter.: %d · sesión: %d)\n",
-		rem, a.ctxBudget, a.ctxUsed, a.lastTurnTokens, a.sessionTokens)
+	fmt.Fprintf(&sb, "Contexto M1 (%s): %d/%d tok disp. (usados: %d)\n",
+		shortHostPort(a.cfg.LlamaURL), a.ctxM1.remaining(), a.ctxM1.budget, a.ctxM1.used)
+	fmt.Fprintf(&sb, "Contexto M2 (%s): %d/%d tok disp. (usados: %d)\n",
+		shortHostPort(a.cfg.LlamaCodeURL), a.ctxM2.remaining(), a.ctxM2.budget, a.ctxM2.used)
+	fmt.Fprintf(&sb, "Total acumulado sesión: %d tok (Embed no consume CTX de chat)\n", a.sessionTokens)
 	sb.WriteString("\n=== CONVERSACIÓN ===\n")
 	if len(a.messages) == 0 {
 		sb.WriteString("(sin mensajes todavía)\n")
@@ -3130,18 +3377,6 @@ func readEnvCtxBudget() int {
 		}
 	}
 	return 4096
-}
-
-func (a *app) detectContextSizeAsync() {
-	if a.router == nil || a.router.primary == nil {
-		return
-	}
-	pCtx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
-	defer cancel()
-	nCtx, err := a.router.primary.ContextSize(pCtx)
-	if err == nil && nCtx >= 512 && nCtx <= 1048576 {
-		a.emit(uiEvent{kind: evSetCtxBudget, tokens: nCtx})
-	}
 }
 
 func estimateTokens(text string) int {
