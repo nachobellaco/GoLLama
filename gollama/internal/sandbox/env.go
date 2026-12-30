@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,11 +16,19 @@ import (
 
 var (
 	rePyPkgName    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-\[\]=<>!~]*$`)
+	reTrustedHost  = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
 	reGoModPath    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-/@]*$`)
 	rePyMissingMod = regexp.MustCompile(`ModuleNotFoundError:\s*No module named\s*['"]([A-Za-z0-9_.-]+)['"]`)
 	reGoMissingPkg = regexp.MustCompile(`no required module provides package\s+([A-Za-z0-9._\-/]+)`)
 	reGoFindErr    = regexp.MustCompile(`cannot find package\s+"([^"]+)"`)
 )
+
+// PipOptions configura el repositorio Python opcional leído desde .env.
+type PipOptions struct {
+	IndexURL     string
+	TrustedHosts []string
+	AllowHTTP    bool
+}
 
 // EnvResult contiene la salida de un comando de entorno (venv/pip o go).
 type EnvResult struct {
@@ -115,11 +124,127 @@ func GoStatus(safeRoot string) GoEnvInfo {
 
 // ValidatePyPackage verifica que el nombre de paquete pip sea seguro (sin flags ni shell).
 func ValidatePyPackage(raw string) (string, error) {
+	return ValidatePySpec(raw, false)
+}
+
+// ValidatePySpec valida un paquete PyPI o una URL (https://, git+https://, o http:///git+http:// solo si allowHTTP=true).
+func ValidatePySpec(raw string, allowHTTP bool) (string, error) {
 	pkg := strings.TrimSpace(raw)
-	if pkg == "" || strings.HasPrefix(pkg, "-") || !rePyPkgName.MatchString(pkg) {
+	if pkg == "" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, " \t\r\n") {
+		return "", fmt.Errorf("nombre de paquete Python inválido: %q (ejemplo: requests o numpy==1.26.4)", raw)
+	}
+	lower := strings.ToLower(pkg)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "git+http://") {
+		if !allowHTTP {
+			return "", errors.New("repositorio HTTP sin TLS bloqueado por seguridad; pon PYTHON_PIP_ALLOW_HTTP=true en .env y ejecuta /recargar")
+		}
+		rawURL := strings.TrimPrefix(pkg, "git+")
+		rawURL = strings.TrimPrefix(rawURL, "GIT+")
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Scheme != "http" || u.Hostname() == "" {
+			return "", fmt.Errorf("URL HTTP inválida: %q", raw)
+		}
+		return pkg, nil
+	}
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "git+https://") {
+		rawURL := strings.TrimPrefix(pkg, "git+")
+		rawURL = strings.TrimPrefix(rawURL, "GIT+")
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+			return "", fmt.Errorf("URL HTTPS inválida: %q", raw)
+		}
+		return pkg, nil
+	}
+	if !rePyPkgName.MatchString(pkg) {
 		return "", fmt.Errorf("nombre de paquete Python inválido: %q (ejemplo: requests o numpy==1.26.4)", raw)
 	}
 	return pkg, nil
+}
+
+// DescribePipOptions resume en una línea la configuración pip activa de .env.
+func DescribePipOptions(opts PipOptions) string {
+	var parts []string
+	if strings.TrimSpace(opts.IndexURL) != "" {
+		parts = append(parts, "index="+strings.TrimSpace(opts.IndexURL))
+	}
+	if opts.AllowHTTP {
+		parts = append(parts, "HTTP=ON (sin TLS)")
+	} else {
+		parts = append(parts, "HTTP=OFF")
+	}
+	if len(opts.TrustedHosts) > 0 {
+		parts = append(parts, "trusted="+strings.Join(opts.TrustedHosts, ","))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func buildPipInstallArgs(pkg string, opts PipOptions) ([]string, error) {
+	args := []string{"-m", "pip", "install"}
+	trusted := make([]string, 0, len(opts.TrustedHosts)+2)
+	seen := make(map[string]bool)
+	addHost := func(raw string) error {
+		h := strings.TrimSpace(raw)
+		if h == "" {
+			return nil
+		}
+		// Aceptar host simple o host:puerto; si viene como URL extraer el hostname.
+		if strings.Contains(h, "://") {
+			if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+				h = u.Hostname()
+			}
+		}
+		if strings.HasPrefix(h, "-") || !reTrustedHost.MatchString(h) {
+			return fmt.Errorf("trusted-host inválido en .env: %q", raw)
+		}
+		key := strings.ToLower(h)
+		if !seen[key] {
+			seen[key] = true
+			trusted = append(trusted, h)
+		}
+		return nil
+	}
+
+	if idxURL := strings.TrimSpace(opts.IndexURL); idxURL != "" {
+		u, err := url.Parse(idxURL)
+		if err != nil || u.Hostname() == "" || strings.ContainsAny(idxURL, " \t\r\n") {
+			return nil, fmt.Errorf("PYTHON_PIP_INDEX_URL inválida: %q", idxURL)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+		case "http":
+			if !opts.AllowHTTP {
+				return nil, errors.New("PYTHON_PIP_INDEX_URL usa http:// sin TLS; pon PYTHON_PIP_ALLOW_HTTP=true en .env y ejecuta /recargar")
+			}
+			if err := addHost(u.Hostname()); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("esquema no permitido en PYTHON_PIP_INDEX_URL: %q (usa https:// o http://)", u.Scheme)
+		}
+		args = append(args, "--index-url", idxURL)
+	}
+
+	lowerPkg := strings.ToLower(pkg)
+	if opts.AllowHTTP && (strings.HasPrefix(lowerPkg, "http://") || strings.HasPrefix(lowerPkg, "git+http://")) {
+		rawURL := strings.TrimPrefix(pkg, "git+")
+		rawURL = strings.TrimPrefix(rawURL, "GIT+")
+		if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+			if err := addHost(u.Hostname()); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	for _, h := range opts.TrustedHosts {
+		if err := addHost(h); err != nil {
+			return nil, err
+		}
+	}
+	for _, h := range trusted {
+		args = append(args, "--trusted-host", h)
+	}
+	args = append(args, pkg)
+	return args, nil
 }
 
 // ValidateGoModule verifica que la ruta de módulo/paquete Go sea segura (sin flags ni shell).
@@ -199,13 +324,22 @@ func CreatePythonVenv(ctx context.Context, safeRoot string) EnvResult {
 	return runEnvCmd(ctx, root, 90*time.Second, py, "-m", "venv", ".venv")
 }
 
-// PipInstall instala un paquete validado dentro de sandbox/.venv (si no existe, pide crearlo primero).
+// PipInstall instala un paquete PyPI estándar dentro de sandbox/.venv.
 func PipInstall(ctx context.Context, safeRoot, rawPkg string) EnvResult {
+	return PipInstallWithOptions(ctx, safeRoot, rawPkg, PipOptions{})
+}
+
+// PipInstallWithOptions instala un paquete o URL respetando el repositorio y permiso HTTP de .env.
+func PipInstallWithOptions(ctx context.Context, safeRoot, rawPkg string, opts PipOptions) EnvResult {
 	root, err := ResolveSafeRoot(safeRoot)
 	if err != nil {
 		return EnvResult{ExitCode: -1, Err: err}
 	}
-	pkg, err := ValidatePyPackage(rawPkg)
+	pkg, err := ValidatePySpec(rawPkg, opts.AllowHTTP)
+	if err != nil {
+		return EnvResult{ExitCode: -1, Err: err}
+	}
+	args, err := buildPipInstallArgs(pkg, opts)
 	if err != nil {
 		return EnvResult{ExitCode: -1, Err: err}
 	}
@@ -213,7 +347,7 @@ func PipInstall(ctx context.Context, safeRoot, rawPkg string) EnvResult {
 	if !info.HasVenv {
 		return EnvResult{ExitCode: -1, Err: errors.New("no existe sandbox/.venv todavía; crea el entorno primero")}
 	}
-	return runEnvCmd(ctx, root, 120*time.Second, info.PythonBin, "-m", "pip", "install", pkg)
+	return runEnvCmd(ctx, root, 120*time.Second, info.PythonBin, args...)
 }
 
 // PipList lista los paquetes instalados dentro de sandbox/.venv.

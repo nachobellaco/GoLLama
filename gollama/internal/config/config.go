@@ -57,6 +57,9 @@ type Config struct {
 	SandboxTimeoutSec     int                `json:"sandbox_timeout_sec"`
 	SandboxMaxOutputChars int                `json:"sandbox_max_output_chars"`
 	SandboxAllowedExt     []string           `json:"sandbox_allowed_ext"`
+	PythonPipIndexURL     string             `json:"python_pip_index_url"`
+	PythonPipTrustedHosts []string           `json:"python_pip_trusted_hosts"`
+	PythonPipAllowHTTP    bool               `json:"python_pip_allow_http"`
 	AgentMaxLoops         int                `json:"agent_max_loops"`
 	AgentSleepSec         int                `json:"agent_sleep_sec"`
 	Profile               string             `json:"profile"`
@@ -350,11 +353,29 @@ func buildFromEnv(envFile string, loaded bool) Config {
 		SandboxTimeoutSec:     sandboxTimeout,
 		SandboxMaxOutputChars: sandboxMaxOut,
 		SandboxAllowedExt:     envCSV("SANDBOX_ALLOWED_EXT", []string{".sh", ".py", ".go", ".js", ".ts"}),
+		PythonPipIndexURL:     strings.TrimSpace(os.Getenv("PYTHON_PIP_INDEX_URL")),
+		PythonPipTrustedHosts: envRawCSV("PYTHON_PIP_TRUSTED_HOSTS"),
+		PythonPipAllowHTTP:    envBool("PYTHON_PIP_ALLOW_HTTP", false),
 		AgentMaxLoops:         agentMaxLoops,
 		AgentSleepSec:         agentSleepSec,
 		Profile:               activeProfile,
 		Profiles:              profiles,
 	}
+}
+
+func envRawCSV(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		v := strings.TrimSpace(part)
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func envCSV(key string, fallback []string) []string {

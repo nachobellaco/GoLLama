@@ -116,7 +116,9 @@ func (a *app) renderSandboxPanel(out *strings.Builder, width, height, startRow i
 			reqState = "sí"
 		}
 		writeLine(ansiFgMuted, "")
-		writeLine(ansiBold+ansiFgYellow, fmt.Sprintf("PYTHON (%s · requirements.txt: %s) — todo pide confirmación [S/N]", pyState, reqState))
+		pipSummary := sandbox.DescribePipOptions(a.pipOptions())
+		writeLine(ansiBold+ansiFgYellow, fmt.Sprintf("PYTHON (%s · req.txt: %s) — todo pide confirmación [S/N]", pyState, reqState))
+		writeLine(ansiFgMuted, "pip .env: "+pipSummary)
 		drawBtnRow([]sbBtn{
 			{" [Crear .venv] ", ansiBgBtnYes, "env_py_venv"},
 			{" [pip install texto] ", ansiBgBtnAct, "env_py_install_input"},
@@ -278,6 +280,18 @@ func parseSuggestedLibs(text string) [][2]string {
 	return out
 }
 
+func (a *app) pipOptions() sandbox.PipOptions {
+	var hosts []string
+	if len(a.cfg.PythonPipTrustedHosts) > 0 {
+		hosts = append([]string(nil), a.cfg.PythonPipTrustedHosts...)
+	}
+	return sandbox.PipOptions{
+		IndexURL:     a.cfg.PythonPipIndexURL,
+		TrustedHosts: hosts,
+		AllowHTTP:    a.cfg.PythonPipAllowHTTP,
+	}
+}
+
 // startSandboxEnvAction ejecuta acciones sobre Python (.venv/pip) o Go (go.mod/get/tidy/vet/test/build)
 // pidiendo confirmación explícita antes de cualquier comando que modifique el entorno.
 func (a *app) startSandboxEnvAction(lang, op, arg string) {
@@ -293,15 +307,16 @@ func (a *app) startSandboxEnvAction(lang, op, arg string) {
 	workCtx, cancel := context.WithCancel(a.ctx)
 	a.taskCancel = cancel
 	sbDir := a.cfg.SandboxDir
+	pipOpts := a.pipOptions()
 
 	go func() {
 		defer cancel()
-		a.runSandboxEnvActionSync(workCtx, sbDir, lang, op, arg)
+		a.runSandboxEnvActionSync(workCtx, sbDir, pipOpts, lang, op, arg)
 		a.emit(uiEvent{kind: evDone})
 	}()
 }
 
-func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir, lang, op, arg string) {
+func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pipOpts sandbox.PipOptions, lang, op, arg string) {
 	confirmCmd := func(title, cmdDesc string) bool {
 		return a.askConfirm(workCtx, title, cmdDesc, "S: Ejecutar", "N: Cancelar")
 	}
@@ -333,13 +348,20 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir, lang, op, 
 			a.emit(uiEvent{kind: evStatus, status: "Creando sandbox/.venv..."})
 			reportRes("py_venv", sandbox.CreatePythonVenv(workCtx, sbDir))
 		case "install":
-			pkg, err := sandbox.ValidatePyPackage(arg)
+			pkg, err := sandbox.ValidatePySpec(arg, pipOpts.AllowHTTP)
 			if err != nil {
 				a.emitLog(msgError, err.Error())
 				return
 			}
+			extra := ""
+			if pipOpts.IndexURL != "" {
+				extra += " --index-url " + pipOpts.IndexURL
+			}
+			if strings.HasPrefix(strings.ToLower(pkg), "http://") || strings.HasPrefix(strings.ToLower(pkg), "git+http://") || strings.HasPrefix(strings.ToLower(pipOpts.IndexURL), "http://") {
+				extra += " [AVISO: HTTP sin TLS]"
+			}
 			if !sandbox.PythonStatus(sbDir).HasVenv {
-				if !confirmCmd("Crear .venv e instalar paquete", fmt.Sprintf("1) python3 -m venv .venv   2) pip install %s (en %s)", pkg, sbDir)) {
+				if !confirmCmd("Crear .venv e instalar paquete", fmt.Sprintf("1) python3 -m venv .venv   2) pip install %s%s (en %s)", pkg, extra, sbDir)) {
 					a.emitLog(msgSystem, "Instalación cancelada.")
 					return
 				}
@@ -349,12 +371,12 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir, lang, op, 
 				if vRes.ExitCode != 0 || vRes.Err != nil {
 					return
 				}
-			} else if !confirmCmd("Instalar librería Python", fmt.Sprintf("pip install %s (dentro de sandbox/.venv)", pkg)) {
+			} else if !confirmCmd("Instalar librería Python", fmt.Sprintf("pip install %s%s (sandbox/.venv)", pkg, extra)) {
 				a.emitLog(msgSystem, "Instalación cancelada.")
 				return
 			}
 			a.emit(uiEvent{kind: evStatus, status: "pip install " + pkg + "..."})
-			reportRes("py_pip_install", sandbox.PipInstall(workCtx, sbDir, pkg))
+			reportRes("py_pip_install", sandbox.PipInstallWithOptions(workCtx, sbDir, pkg, pipOpts))
 		case "list":
 			reportRes("py_pip_list", sandbox.PipList(workCtx, sbDir))
 		case "freeze":
@@ -445,6 +467,8 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 		codeProfile = cfgSnapshot.ActiveProfile()
 	}
 	cleanInstr := strings.TrimSpace(instruction)
+
+	pipOpts := a.pipOptions()
 
 	go func() {
 		defer cancel()
@@ -552,7 +576,7 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 				if lib[0] == "go" {
 					op = "get"
 				}
-				a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, lib[0], op, lib[1])
+				a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, pipOpts, lib[0], op, lib[1])
 			}
 
 			improved := extractFirstCodeBlock(res.Text)
@@ -595,7 +619,7 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 								if missLang == "go" {
 									op = "get"
 								}
-								a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, missLang, op, missPkg)
+								a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, pipOpts, missLang, op, missPkg)
 							}
 						}
 					}
