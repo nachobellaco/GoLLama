@@ -548,15 +548,18 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 			if runRes.Err != nil {
 				errTxt = " | error: " + runRes.Err.Error()
 			}
-			execReport = fmt.Sprintf("Código salida: %d · %s%s\nSalida:\n%s", runRes.ExitCode, runRes.Duration.Round(time.Millisecond), errTxt, runRes.Output)
-			a.emitLog(msgSystem, fmt.Sprintf("[prueba %s] exit=%d · %s", rel, runRes.ExitCode, runRes.Duration.Round(time.Millisecond)))
+			auditRep := sandbox.AnalyzeOutput(rel, runRes.ExitCode, runRes.Output, errTxt)
+			execReport = fmt.Sprintf("%s\nCódigo salida: %d · %s%s\nSalida:\n%s", sandbox.FormatAuditReport(auditRep), runRes.ExitCode, runRes.Duration.Round(time.Millisecond), errTxt, runRes.Output)
+			a.emitLog(msgSystem, fmt.Sprintf("[prueba %s] exit=%d · %s · %s", rel, runRes.ExitCode, runRes.Duration.Round(time.Millisecond), auditRep.SummaryLine))
 		}
 
 		pyInfo := sandbox.PythonStatus(cfgSnapshot.SandboxDir)
 		goInfo := sandbox.GoStatus(cfgSnapshot.SandboxDir)
 		envNote := fmt.Sprintf("Entorno sandbox actual: Python .venv=%v, Go go.mod=%v (%s).", pyInfo.HasVenv, goInfo.HasGoMod, firstNonEmpty(goInfo.ModName, "sin módulo"))
 
-		memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), rel+" "+cleanInstr+" "+content[:min(len(content), 200)], 5)
+		qText := rel + " " + cleanInstr + " " + content[:min(len(content), 200)]
+		memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), qText, 5)
+		memBlock += a.truthContextBlock("programador", qText, memBlock, 4)
 		var prompt string
 		if improve {
 			orderBlock := "Aplica mejoras reales y concretas (no devuelvas el código idéntico): valida casos borde, mejora estructura/claridad y manejo de errores."

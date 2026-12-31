@@ -21,6 +21,7 @@ import (
 	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/planner"
 	"github.com/usuario/gollama/internal/sandbox"
+	"github.com/usuario/gollama/internal/truth"
 	"github.com/usuario/gollama/internal/websearch"
 )
 
@@ -72,6 +73,7 @@ const (
 	panelSandbox
 	panelPlan
 	panelMemory
+	panelTruth
 	panelSessions
 	panelSettings
 	panelLog
@@ -91,6 +93,13 @@ type confirmRequest struct {
 	yesText string
 	noText  string
 	replyCh chan bool
+}
+
+type truthChoiceRequest struct {
+	title   string
+	summary string
+	oldID   string
+	replyCh chan string
 }
 
 type saveErrorArgs struct {
@@ -122,8 +131,10 @@ const (
 	evEndStream
 	evStatus
 	evConfirm
+	evTruthChoice
 	evDone
 	evReloadPlan
+	evRefreshTruth
 	evSetHistory
 	evSetCtxBudget
 	evSetCtxUsed
@@ -142,8 +153,9 @@ type uiEvent struct {
 	msgKind   msgKind
 	prefix    string
 	text      string
-	confirm   *confirmRequest
-	status    string
+	confirm     *confirmRequest
+	truthChoice *truthChoiceRequest
+	status      string
 	history   []llama.Message
 	tokens    int
 	modelSlot string
@@ -234,6 +246,7 @@ type app struct {
 	cfg       *config.Config
 	router    *modelRouter
 	mem       *memory.Store
+	truth     *truth.Store
 	planStore *planner.Store
 
 	width       int
@@ -262,13 +275,26 @@ type app struct {
 	selectedScript     string
 	sandboxEnvMode     bool
 	improvePromptMode  bool
+	truthEntries       []truth.Entry
+	truthStats         truth.Stats
+	selectedTruthID    string
+	truthQuery         string
+	truthRoleFilter    string
+	truthDateFilter    string
+	truthKindFilter    string
+	truthShowOld       bool
+	truthVolumesView   bool
+	truthHistoryView   bool
+	truthHistoryItems  []truth.HistoryEntry
+	truthInputMode     string
 	health             portHealth
 	evLog            *eventLogger
 
-	busy        bool
-	busyStatus  string
-	taskCancel  context.CancelFunc
-	pendingConf *confirmRequest
+	busy               bool
+	busyStatus         string
+	taskCancel         context.CancelFunc
+	pendingConf        *confirmRequest
+	pendingTruthChoice *truthChoiceRequest
 
 	buttons  []btnRect
 	uiCh     chan uiEvent
@@ -295,6 +321,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 	}()
 
 	planStore, planErr := planner.New(cfg.DataDir)
+	truthStore, truthErr := truth.Open(cfg.DataDir)
 	w, h := getTermSize()
 
 	evLog := newEventLogger(cfg.DataDir)
@@ -302,32 +329,42 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 
 	initialBudget := readEnvCtxBudget()
 	a := &app{
-		ctx:        ctx,
-		cfg:        cfg,
-		router:     newModelRouter(cfg, client),
-		mem:        mem,
-		planStore:  planStore,
-		width:      w,
-		height:     h,
-		cmdHistIdx: -1,
-		ctxM1:      modelCTX{budget: initialBudget},
-		ctxM2:      modelCTX{budget: initialBudget},
-		ctxBudget:  initialBudget,
-		health:     portHealth{primary: "?", code: "?", embed: "?"},
-		evLog:      evLog,
-		uiCh:       make(chan uiEvent, 256),
-		inputCh:    make(chan inputEvent, 256),
+		ctx:             ctx,
+		cfg:             cfg,
+		router:          newModelRouter(cfg, client),
+		mem:             mem,
+		truth:           truthStore,
+		planStore:       planStore,
+		truthRoleFilter: "todos_filtro",
+		truthDateFilter: "todas",
+		truthKindFilter: "todos",
+		truthShowOld:    true,
+		width:           w,
+		height:          h,
+		cmdHistIdx:      -1,
+		ctxM1:           modelCTX{budget: initialBudget},
+		ctxM2:           modelCTX{budget: initialBudget},
+		ctxBudget:       initialBudget,
+		health:          portHealth{primary: "?", code: "?", embed: "?"},
+		evLog:           evLog,
+		uiCh:            make(chan uiEvent, 256),
+		inputCh:         make(chan inputEvent, 256),
 	}
 	a.reloadPlan()
 	a.refreshSandboxScripts()
-	a.logEvent("APP_START", fmt.Sprintf("GoLlama TUI iniciado · perfil=%s · M1=%s · M2=%s · embed=%s · ctx=%d · log=%s",
-		cfg.ActiveProfile().Name, cfg.LlamaURL, cfg.LlamaCodeURL, cfg.EmbedURL, a.ctxBudget, evLog.Path()))
+	a.refreshTruthEntries()
+	a.logEvent("APP_START", fmt.Sprintf("GoLlama TUI iniciado · perfil=%s · M1=%s · M2=%s · embed=%s · ctx=%d · verdad=%s · log=%s",
+		cfg.ActiveProfile().Name, cfg.LlamaURL, cfg.LlamaCodeURL, cfg.EmbedURL, a.ctxBudget, truthStore.Engine(), evLog.Path()))
 
-	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo (modo único) · M1: %s (%d tok) · log: %s", cfg.LlamaURL, a.ctxM1.budget, evLog.Path()))
-	a.addLog(msgSystem, "Botones abajo: F2 3M · F4 Sandbox (explorar/revisar/mejorar) · Sesiones · Ajustes · Compactar · Log · Exportar.")
+	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo (modo único) · M1: %s (%d tok) · Verdad: %s · log: %s", cfg.LlamaURL, a.ctxM1.budget, truthStore.Engine(), evLog.Path()))
+	a.addLog(msgSystem, "Botones abajo: F2 3M · F4 Sandbox · F7 Memoria · Verdad (5MB) · Sesiones · Ajustes · Compactar · Log · Exportar.")
 	if planErr != nil {
 		a.logEvent("PLAN_WARN", planErr.Error())
 		a.addLog(msgWarn, fmt.Sprintf("No se pudo inicializar data/current_plan.json: %v", planErr))
+	}
+	if truthErr != nil {
+		a.logEvent("TRUTH_WARN", truthErr.Error())
+		a.addLog(msgWarn, fmt.Sprintf("No se pudo inicializar Memoria de Verdad (data/verdad): %v", truthErr))
 	}
 
 	// checkPortsAsync comprueba salud de M1/M2/Embed y detecta n_ctx independiente de M1 y M2 (sin duplicar logs).
@@ -420,6 +457,14 @@ func (a *app) cancelActiveTask() {
 		default:
 		}
 	}
+	if a.pendingTruthChoice != nil {
+		ch := a.pendingTruthChoice.replyCh
+		a.pendingTruthChoice = nil
+		select {
+		case ch <- "cancel":
+		default:
+		}
+	}
 	if a.taskCancel != nil {
 		a.taskCancel()
 		a.taskCancel = nil
@@ -504,6 +549,9 @@ func (a *app) handleUIEvent(ev uiEvent) {
 		a.panel = panelNone
 		a.pendingConf = ev.confirm
 		a.scrollLines = 0
+	case evTruthChoice:
+		a.pendingTruthChoice = ev.truthChoice
+		a.scrollLines = 0
 	case evSetHistory:
 		a.history = ev.history
 	case evSetCtxBudget:
@@ -574,6 +622,8 @@ func (a *app) handleUIEvent(ev uiEvent) {
 		}
 	case evReloadPlan:
 		a.reloadPlan()
+	case evRefreshTruth:
+		a.refreshTruthEntries()
 	case evDone:
 		a.busy = false
 		a.busyStatus = ""
@@ -609,6 +659,35 @@ func (a *app) emitLog(kind msgKind, text string) {
 }
 
 func (a *app) handleInput(ev inputEvent) {
+	// Si hay una decisión pendiente de duplicado/contradicción en Verdad, aceptar 1/2/3/Esc o clic.
+	if a.pendingTruthChoice != nil {
+		switch ev.kind {
+		case keyRune:
+			ch := strings.ToLower(string(ev.r))
+			switch ch {
+			case "1", "s", "y":
+				a.resolveTruthChoice("replace")
+				return
+			case "2", "a":
+				a.resolveTruthChoice("update")
+				return
+			case "3", "d":
+				a.resolveTruthChoice("both")
+				return
+			case "n", "c":
+				a.resolveTruthChoice("cancel")
+				return
+			}
+		case keyEnter, keyEscape:
+			a.resolveTruthChoice("cancel")
+			return
+		case keyMouseClick:
+			if a.handleTruthChoiceMouseClick(ev.mouseX, ev.mouseY) {
+				return
+			}
+		}
+		return
+	}
 	// Si hay una confirmación pendiente, aceptar teclas rápidas s/n/Enter/Esc o clic en sus botones.
 	if a.pendingConf != nil {
 		switch ev.kind {
@@ -754,6 +833,9 @@ func (a *app) handleInput(ev inputEvent) {
 			if len(a.cmdHistory) > 100 {
 				a.cmdHistory = a.cmdHistory[len(a.cmdHistory)-100:]
 			}
+			if a.handleTruthInputSubmit(line) {
+				return
+			}
 			if a.panel == panelSandbox && a.improvePromptMode && a.selectedScript != "" && !strings.HasPrefix(line, "/") {
 				a.startSandboxReviewOrImprove(a.selectedScript, true, line)
 				return
@@ -832,6 +914,19 @@ func (a *app) handleConfirmMouseClick(x, y int) bool {
 	for _, b := range a.buttons {
 		if y == b.y && x >= b.x1 && x <= b.x2 {
 			if b.action == "confirm_yes" || b.action == "confirm_no" || b.action == "quit" {
+				a.executeAction(b.action)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *app) handleTruthChoiceMouseClick(x, y int) bool {
+	for _, b := range a.buttons {
+		if y == b.y && x >= b.x1 && x <= b.x2 {
+			switch b.action {
+			case "truth_choice_replace", "truth_choice_update", "truth_choice_both", "truth_choice_cancel", "quit":
 				a.executeAction(b.action)
 				return true
 			}
@@ -1172,7 +1267,9 @@ func (a *app) executeAction(action string) {
 		case strings.HasPrefix(action, "quick:"):
 			a.runQuickPrompt(strings.TrimPrefix(action, "quick:"))
 		default:
-			a.adjustSetting(action)
+			if !a.handleTruthAction(action) {
+				a.adjustSetting(action)
+			}
 		}
 	}
 }
@@ -1513,6 +1610,19 @@ func (a *app) handleSubmit(prompt string) {
 
 	case prompt == "/memoria":
 		a.panel = panelMemory
+		return
+
+	case prompt == "/verdad" || prompt == "/verdades":
+		a.handleTruthCommand("")
+		return
+
+	case strings.HasPrefix(prompt, "/verdad ") || strings.HasPrefix(prompt, "/verdades "):
+		raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/verdad "), "/verdades "))
+		a.handleTruthCommand(raw)
+		return
+
+	case prompt == "/auditar" || strings.HasPrefix(prompt, "/auditar "):
+		a.startAuditScript(strings.TrimSpace(strings.TrimPrefix(prompt, "/auditar")))
 		return
 
 	case strings.HasPrefix(prompt, "/olvidar "):
@@ -1864,7 +1974,9 @@ func (a *app) startChatTurn(prompt string) {
 		}
 
 		historySnap = append(historySnap, llama.Message{Role: "user", Content: userPrompt})
-		sysText := active.SystemText + a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), prompt, 8)
+		memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), prompt, 8)
+		truthBlock := a.truthContextBlock(active.Name, prompt, memBlock, 4)
+		sysText := active.SystemText + memBlock + truthBlock
 		reqMsgs := make([]llama.Message, 0, len(historySnap)+1)
 		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
 		reqMsgs = append(reqMsgs, historySnap...)
@@ -2071,9 +2183,19 @@ func (a *app) startPlanCreation(goal string) {
 		activeClient, targetLabel := a.router.forRole(workCtx, &cfgSnapshot, "agente", a.emitLog)
 		a.emitLog(msgSystem, fmt.Sprintf("[Planificador agente @ %s] Organizando: %s", shortHostPort(targetLabel), goal))
 		memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), goal, 6)
+		memBlock += a.truthContextBlock("agente", goal, memBlock, 4)
+
+		exhaustive := strings.HasPrefix(strings.ToLower(strings.TrimSpace(goal)), "exhaustivo ")
+		cleanGoal := strings.TrimSpace(goal)
+		extraPlanRule := ""
+		if exhaustive {
+			cleanGoal = strings.TrimSpace(goal[len("exhaustivo "):])
+			extraPlanRule = "\nEste es un PLAN DE REVISIÓN EXHAUSTIVO: incluye un paso de ejecución/auditoría que cuente cuántos casos pasaron y cuántos fallaron, liste cada caso fallido exacto, y un paso final de verificación limpia."
+		}
 
 		sysPrompt := active.SystemText + memBlock +
 			"\n\nDivide el objetivo del usuario en 2 a 4 tareas reales y concretas (NO uses frases genéricas ni copies ejemplos)." +
+			extraPlanRule +
 			"\nResponde solo con una línea por tarea usando el separador | (sin saludos ni explicaciones):" +
 			"\nTAREA 1 | programador | nombre.ext | redactar el código concreto" +
 			"\nReglas: en la segunda columna escribe exactamente 'programador' (código/scripts) o 'agente' (análisis/revisión)." +
@@ -2081,7 +2203,7 @@ func (a *app) startPlanCreation(goal string) {
 
 		planMsgs := []llama.Message{
 			{Role: "system", Content: sysPrompt},
-			{Role: "user", Content: goal},
+			{Role: "user", Content: cleanGoal},
 		}
 		res, err := activeClient.ChatStream(workCtx, llama.ChatRequest{
 			Model:         active.Model,
@@ -2237,6 +2359,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 
 			memQuery := task.Title + " " + task.Script
 			memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), memQuery, 6)
+			memBlock += a.truthContextBlock(role, memQuery, memBlock, 4)
 
 			lowerTitle := strings.ToLower(task.Title)
 			isWriteTask := strings.HasPrefix(lowerTitle, "escribir ") || strings.HasPrefix(lowerTitle, "crear ") || strings.HasPrefix(lowerTitle, "generar ")
@@ -2253,15 +2376,32 @@ func (a *app) startExecutionLoop(rawArgs string) {
 							Timeout:        time.Duration(cfgSnapshot.SandboxTimeoutSec) * time.Second,
 							MaxOutputChars: cfgSnapshot.SandboxMaxOutputChars,
 						})
-						if runRes.ExitCode == 0 && runRes.Err == nil {
-							lastScriptSummary = fmt.Sprintf("Script %s ejecutado correctamente (%s). Salida:\n%s",
-								task.Script, runRes.Duration.Round(time.Millisecond), runRes.Output)
-							a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=0 dur=%s", task.Script, runRes.Duration.Round(time.Millisecond)))
-							a.emitLog(msgOK, fmt.Sprintf("Script OK (%s): %s", runRes.Duration.Round(time.Millisecond), truncateOneLine(runRes.Output, 180)))
+						errSummary := ""
+						if runRes.Err != nil {
+							errSummary = runRes.Err.Error()
+						}
+						auditRep := sandbox.AnalyzeOutput(task.Script, runRes.ExitCode, runRes.Output, errSummary)
+						if !auditRep.HasFailures() {
+							lastScriptSummary = fmt.Sprintf("%s\nSalida:\n%s", sandbox.FormatAuditReport(auditRep), runRes.Output)
+							a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=0 ok=%d dur=%s", task.Script, auditRep.PassedCount, runRes.Duration.Round(time.Millisecond)))
+							a.emitLog(msgOK, fmt.Sprintf("Script OK (%s) · %s", runRes.Duration.Round(time.Millisecond), auditRep.SummaryLine))
 							task.Status = "ok"
-							task.Result = "OK: " + truncateOneLine(runRes.Output, 160)
+							task.Result = auditRep.SummaryLine
 							_ = a.planStore.Save(plan)
 							a.emit(uiEvent{kind: evReloadPlan})
+							if a.truth != nil && a.askConfirm(workCtx, "Guardar éxito en Memoria de Verdad", fmt.Sprintf("%s · %s", task.Script, auditRep.SummaryLine), "S: Guardar", "N: Omitir") {
+								lang := firstNonEmpty(sandbox.ScriptLang(task.Script), "general")
+								a.saveTruthWithCheck(workCtx, truth.Entry{
+									RoleAccess: "todos",
+									Lang:       lang,
+									Kind:       truth.KindSuccess,
+									Title:      "Ejecución verificada: " + task.Script,
+									Script:     task.Script,
+									Result:     auditRep.SummaryLine + "\n" + truncateOneBlock(runRes.Output, 600),
+									Tags:       []string{"sandbox", "verificado", lang},
+									Reviewed:   true,
+								}, true, true)
+							}
 							if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
 								a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Enfriando %s...", sleepDur)})
 								if !sleepWithContext(workCtx, sleepDur) {
@@ -2272,14 +2412,10 @@ func (a *app) startExecutionLoop(rawArgs string) {
 							continue
 						}
 
-						errSummary := ""
-						if runRes.Err != nil {
-							errSummary = runRes.Err.Error()
-						}
-						lastScriptSummary = fmt.Sprintf("Script %s falló (código %d): %s\nSalida:\n%s",
-							task.Script, runRes.ExitCode, errSummary, runRes.Output)
-						a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=%d err=%s", task.Script, runRes.ExitCode, truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 100)))
-						a.emitLog(msgError, fmt.Sprintf("Fallo en %s (código %d): %s", task.Script, runRes.ExitCode, truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 180)))
+						a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=%d ok=%d fail=%d hidden=%v err=%s",
+							task.Script, runRes.ExitCode, auditRep.PassedCount, auditRep.FailedCount, auditRep.HasHiddenFailures,
+							truncateOneLine(firstNonEmpty(auditRep.SummaryLine, firstNonEmpty(errSummary, runRes.Output)), 100)))
+						a.emitLog(msgError, sandbox.FormatAuditReport(auditRep))
 
 						_, lastScriptSummary = a.repairAndVerifyLoop(
 							workCtx, &cfgSnapshot, pipOpts, goOpts, safeRoot,
@@ -2484,13 +2620,17 @@ func (a *app) render() {
 	btnDefs := a.buttonDefs()
 	btnRows := layoutButtonRows(btnDefs, w)
 	confirmRows := 0
-	if a.pendingConf != nil {
+	if a.pendingConf != nil || a.pendingTruthChoice != nil {
 		confirmRows = 2
+	}
+	truthBarRows := 0
+	if a.truth != nil {
+		truthBarRows = 1
 	}
 	inputRows := 1
 	sepRows := 1
 
-	bodyHeight := h - 2 - sepRows - inputRows - confirmRows - len(btnRows)
+	bodyHeight := h - 2 - sepRows - inputRows - confirmRows - truthBarRows - len(btnRows)
 	if bodyHeight < 3 {
 		bodyHeight = 3
 	}
@@ -2505,9 +2645,39 @@ func (a *app) render() {
 	// 5. Línea separadora.
 	out.WriteString(ansiFgMuted + strings.Repeat("─", w) + ansiReset + "\r\n")
 
-	// 6. Fila(s) de confirmación inline con botones clicables (si aplica).
+	// 6. Fila(s) de confirmación o decisión de duplicado/contradicción inline con botones clicables.
 	currentRow := 2 + bodyHeight + 1
-	if a.pendingConf != nil {
+	if a.pendingTruthChoice != nil {
+		currentRow++
+		summary := strings.ReplaceAll(a.pendingTruthChoice.summary, "\n", " · ")
+		titleLine := padOrTrim(fmt.Sprintf(" %s: %s", a.pendingTruthChoice.title, summary), w)
+		out.WriteString(ansiBgPanel + ansiBold + ansiFgYellow + titleLine + ansiReset + "\r\n")
+
+		currentRow++
+		type cBtn struct {
+			label  string
+			bg     string
+			action string
+		}
+		choices := []cBtn{
+			{" [1: Reemplazar vieja] ", ansiBgBtnYes, "truth_choice_replace"},
+			{" [2: Actualizar] ", ansiBgBtnAct, "truth_choice_update"},
+			{" [3: Guardar ambas] ", ansiBgBtn, "truth_choice_both"},
+			{" [Esc: Cancelar] ", ansiBgBtnNo, "truth_choice_cancel"},
+		}
+		out.WriteString(ansiBgPanel + " ")
+		x := 2
+		for _, c := range choices {
+			l := utf8.RuneCountInString(c.label)
+			if x+l >= w {
+				break
+			}
+			out.WriteString(c.bg + ansiBold + ansiFgWhite + c.label + ansiReset + ansiBgPanel + " ")
+			a.buttons = append(a.buttons, btnRect{x1: x, x2: x + l - 1, y: currentRow, action: c.action})
+			x += l + 1
+		}
+		out.WriteString(strings.Repeat(" ", max(0, w-x+1)) + ansiReset + "\r\n")
+	} else if a.pendingConf != nil {
 		currentRow++
 		titleLine := padOrTrim(fmt.Sprintf(" Confirmar [%s]: %s", a.pendingConf.title, a.pendingConf.summary), w)
 		out.WriteString(ansiBgPanel + ansiBold + ansiFgYellow + titleLine + ansiReset + "\r\n")
@@ -2550,6 +2720,25 @@ func (a *app) render() {
 	inputFill := max(0, w-promptLen-utf8.RuneCountInString(visibleInput))
 	out.WriteString(ansiBgInput + ansiBold + ansiFgCyan + promptPrefix + ansiReset + ansiBgInput + ansiFgWhite + visibleInput + strings.Repeat(" ", inputFill) + ansiReset + "\r\n")
 
+	// 6b. Barra rápida de estado de Memoria de Verdad (cantidad, espacio y notas restantes antes de rotar).
+	if a.truth != nil {
+		currentRow++
+		st := a.truthStats
+		mbAct := float64(st.ActiveBytes) / (1024 * 1024)
+		mbMax := float64(truth.MaxVolumeBytes) / (1024 * 1024)
+		unread := ""
+		if st.UnreadCount > 0 {
+			unread = fmt.Sprintf(" · %d sin leer", st.UnreadCount)
+		}
+		barFG := ansiFgMuted
+		if float64(st.ActiveBytes) >= float64(truth.MaxVolumeBytes)*0.85 {
+			barFG = ansiFgYellow
+		}
+		barText := fmt.Sprintf(" Verdad [%s]: %d notas · %.2f/%.0fMB · ~%d rest. antes de rotar%s",
+			firstNonEmpty(st.ActiveVolume, "verdad_001"), st.TotalRecords, mbAct, mbMax, st.EstRemainingNotes, unread)
+		out.WriteString(ansiBgPanel + barFG + padOrTrim(barText, w) + ansiReset + "\r\n")
+	}
+
 	// 7. Barra inferior de botones clicables.
 	for rIdx, row := range btnRows {
 		currentRow++
@@ -2583,7 +2772,7 @@ func (a *app) render() {
 	}
 
 	// Posicionar cursor real en la caja de entrada.
-	if a.pendingConf == nil {
+	if a.pendingConf == nil && a.pendingTruthChoice == nil {
 		fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[?25h", inputRow, min(w, cursorCol))
 	}
 
@@ -2606,6 +2795,12 @@ func (a *app) buttonDefs() []btnDef {
 		m3Label = " F2 3M:PARC "
 		m3Active = true
 	}
+	truthLabel := " Verdad "
+	truthActive := a.panel == panelTruth
+	if a.truthStats.UnreadCount > 0 {
+		truthLabel = fmt.Sprintf(" Verdad (%d) ", a.truthStats.UnreadCount)
+		truthActive = true
+	}
 	return []btnDef{
 		{label: " F1 Perfil ", action: "cycle_profile", active: false},
 		{label: m3Label, action: "toggle_multi", active: m3Active || a.panel == panelModels},
@@ -2614,6 +2809,7 @@ func (a *app) buttonDefs() []btnDef {
 		{label: " F5 Plan ", action: "toggle_plan", active: a.panel == panelPlan},
 		{label: " F6 Ejecutar ", action: "run_plan", active: a.busy},
 		{label: " F7 Memoria ", action: "toggle_memory", active: a.panel == panelMemory},
+		{label: truthLabel, action: "toggle_truth", active: truthActive},
 		{label: " Sesiones ", action: "toggle_sessions", active: a.panel == panelSessions},
 		{label: " Ajustes ", action: "toggle_settings", active: a.panel == panelSettings},
 		{label: " Compactar ", action: "compact_now", active: false},
@@ -2944,6 +3140,9 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 	case panelSandbox:
 		a.renderSandboxPanel(out, width, height, startRow, writeLine, &linesDrawn)
 
+	case panelTruth:
+		a.renderTruthPanel(out, width, height, startRow, writeLine, &linesDrawn)
+
 	case panelSessions:
 		a.renderSessionsPanel(out, width, height, startRow, writeLine, &linesDrawn)
 
@@ -2956,8 +3155,9 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			text  string
 		}
 		rawHelp := []helpRow{
-			{ansiFgMuted, "Botones: F1 Perfil · F2 3M · F3 Herram · F4 Sandbox · F5 Plan · F6 Ejecutar · F7 Memoria · Sesiones · Ajustes · Compactar · Log · Exportar · F8 Ayuda · F9 Limpiar · F10 Salir"},
+			{ansiFgMuted, "Botones: F1 Perfil · F2 3M · F3 Herram · F4 Sandbox · F5 Plan · F6 Ejecutar · F7 Memoria · Verdad · Sesiones · Ajustes · Compactar · Log · Exportar · F8 Ayuda · F9 Limpiar · F10 Salir"},
 			{ansiFgMuted, "Barra superior: M1 y M2 llevan su propio CTX real (nomic-embed-text no comparte ventana de chat)."},
+			{ansiFgMuted, "Notas (F7 Memoria) y Verdad (5 MB c/u): los 3 roles (charla, programador, agente) leen notas; si no bastan, consultan Verdad priorizando [PROBADO] y votos útiles según su rol."},
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "WEB Y ARCHIVOS"},
 			{ansiFgWhite, "/buscar <q> -> busca en internet  |  Ej: /buscar euro en dolares"},
@@ -2973,8 +3173,10 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgWhite, "/modelos embed on|off -> nomic-embed (:8083)  |  Ej: /modelos embed on"},
 			{ansiFgWhite, "/sandbox <ruta|on|off> -> ruta segura  |  Ej: /sandbox ./sandbox"},
 			{ansiFgWhite, "/plan <obj> -> crea plan en agente  |  Ej: /plan crear calc.py y probar"},
+			{ansiFgWhite, "/plan exhaustivo <obj> -> plan con conteo OK/FALLOS  |  Ej: /plan exhaustivo probar calc.py"},
 			{ansiFgWhite, "/plan | /plan limpiar -> ver o borrar  |  Ej: /plan limpiar"},
-			{ansiFgWhite, "/ejecutar [script] -> bucle con sleep  |  Ej: /ejecutar --pasos 3 calc.py"},
+			{ansiFgWhite, "/auditar <script> -> cuenta casos OK/FALLOS (incluso exit=0)  |  Ej: /auditar probar.py"},
+			{ansiFgWhite, "/ejecutar [script] -> bucle + reparación + [S/N]  |  Ej: /ejecutar --pasos 4 probar.py"},
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "HERRAMIENTAS, TOKENS, LOG Y PERFILES"},
 			{ansiFgWhite, "/herramientas -> panel ahorro tokens  |  Ej: /herramientas"},
@@ -2993,10 +3195,16 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgWhite, "/recargar -> releer .env sin reiniciar  |  Ej: /recargar"},
 			{ansiFgWhite, "/restablecer -> volver a charla base  |  Ej: /restablecer"},
 			{ansiFgMuted, ""},
-			{ansiBold + ansiFgYellow, "MEMORIA Y SESIÓN"},
-			{ansiFgWhite, "/memoria -> ver notas y errores  |  Ej: /memoria"},
+			{ansiBold + ansiFgYellow, "MEMORIA DE NOTAS Y VERDAD (SQLite 5 MB)"},
+			{ansiFgWhite, "/memoria -> ver notas/errores (acceso: 3 roles)  |  Ej: /memoria"},
 			{ansiFgWhite, "/guardar <nota> -> guarda con confirmar  |  Ej: /guardar mi perro es pluto"},
-			{ansiFgWhite, "/olvidar <id> -> borra entrada  |  Ej: /olvidar err-17355"},
+			{ansiFgWhite, "/olvidar <id> -> borra nota  |  Ej: /olvidar err-17355"},
+			{ansiFgWhite, "/verdad -> revisor/editor (éxitos, fallos, fallos ocultos, [PROBADO] vs [OPINIÓN MODELO])"},
+			{ansiFgWhite, "/verdad volumenes -> ver archivos verdad_001.db (rotación auto 5 MB)  |  Ej: /verdad volumenes"},
+			{ansiFgWhite, "/verdad buscar <q> | rol <rol> | fecha <hoy|semana|mes|todas> | tipo <exito|fallo|fallo_oculto|nota>"},
+			{ansiFgWhite, "/verdad exportar | /verdad importar [ruta] -> copia/importa Verdad en texto plano .txt"},
+			{ansiFgWhite, "/verdad nuevo <titulo> | <resultado> -> guarda como opinión (pregunta si hay duplicado/contradicción)"},
+			{ansiFgWhite, "/verdad borrar <id> -> borra registro  |  En el panel: +Sirvió/-Mal, Historia/Restaurar, Marcar vistas"},
 			{ansiFgWhite, "/reset -> limpia chat y recarga CTX  |  Ej: /reset"},
 			{ansiFgWhite, "/salir -> cierra GoLlama (o F10)  |  Ej: /salir"},
 		}

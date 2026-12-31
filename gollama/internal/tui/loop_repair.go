@@ -11,12 +11,14 @@ import (
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/planner"
 	"github.com/usuario/gollama/internal/sandbox"
+	"github.com/usuario/gollama/internal/truth"
 )
 
 // repairAndVerifyLoop guía al modelo cuando un script permitido (.py, .go, .js, .ts, .sh) falla en el sandbox:
-// 1) Detecta dependencias faltantes y prepara el comando (pip/go/npm) esperando confirmación [S/N].
-// 2) Pide al modelo un comando LIBRERIAS: y/o código corregido con historial de fallos previos para no repetir errores.
-// 3) Re-ejecuta automáticamente tras confirmar cada paso hasta que pase, el usuario cancele o se alcance maxLoops.
+// - Detecta dependencias faltantes (pip/go/npm) y fallos ocultos (incluso con exit=0).
+// - Espera confirmación [S/N] antes de instalar o aplicar cualquier parche.
+// - Si un fallo oculto se arregla, guarda AUTOMÁTICAMENTE una nota probada en Verdad explicando qué falló y cómo se arregló.
+// - Si un fallo se resuelve o sigue abierto, ofrece guardar la lección en lenguaje llano (no solo los éxitos).
 func (a *app) repairAndVerifyLoop(
 	workCtx context.Context,
 	cfgSnapshot *config.Config,
@@ -45,11 +47,19 @@ func (a *app) repairAndVerifyLoop(
 		}
 		return ""
 	}
+	initAudit := sandbox.AnalyzeOutput(task.Script, initialRes.ExitCode, initialRes.Output, errTextOf(initialRes))
+	hadHiddenFailure := initAudit.HasHiddenFailures
+	hiddenDetail := ""
+	if hadHiddenFailure {
+		hiddenDetail = sandbox.FormatAuditReport(initAudit)
+	}
+	firstProblem := truncateOneLine(firstNonEmpty(initAudit.SummaryLine, firstNonEmpty(errTextOf(initialRes), initialRes.Output)), 220)
+
 	saveMemoryPrompt := func(errLine, solLine string) {
 		if strings.TrimSpace(errLine) == "" || strings.TrimSpace(solLine) == "" {
 			return
 		}
-		if a.askConfirm(workCtx, "Guardar aprendizaje en memoria", fmt.Sprintf("%s -> %s", truncateOneLine(errLine, 120), truncateOneLine(solLine, 150)), "S: Guardar", "N: Omitir") {
+		if a.askConfirm(workCtx, "Guardar aprendizaje en notas", fmt.Sprintf("%s -> %s", truncateOneLine(errLine, 120), truncateOneLine(solLine, 150)), "S: Guardar", "N: Omitir") {
 			tags := []string{"sandbox", "ejecucion", langTag}
 			if saved, sErr := a.mem.Save("sandbox:"+task.Script, truncateOneLine(errLine, 220), truncateOneLine(solLine, 320), tags); sErr == nil {
 				a.logEvent("MEMORY_SAVE", fmt.Sprintf("sandbox=%s id=%s", task.Script, saved.ID))
@@ -59,7 +69,7 @@ func (a *app) repairAndVerifyLoop(
 				a.emitLog(msgError, fmt.Sprintf("No se pudo guardar en memoria: %v", sErr))
 			}
 		} else {
-			a.emitLog(msgSystem, "Guardado en memoria omitido.")
+			a.emitLog(msgSystem, "Guardado en notas omitido.")
 		}
 	}
 
@@ -72,7 +82,12 @@ func (a *app) repairAndVerifyLoop(
 		}
 
 		errSummary := errTextOf(runRes)
-		shortErr := truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 160)
+		auditRep := sandbox.AnalyzeOutput(task.Script, runRes.ExitCode, runRes.Output, errSummary)
+		if auditRep.HasHiddenFailures && !hadHiddenFailure {
+			hadHiddenFailure = true
+			hiddenDetail = sandbox.FormatAuditReport(auditRep)
+		}
+		shortErr := truncateOneLine(firstNonEmpty(auditRep.SummaryLine, firstNonEmpty(errSummary, runRes.Output)), 160)
 		acted := false
 		var actionNotes []string
 
@@ -101,6 +116,7 @@ func (a *app) repairAndVerifyLoop(
 			if len(attempts) > 0 {
 				historyBlock = "\n\nIntentos previos que fallaron (NO repitas el mismo enfoque):\n- " + strings.Join(attempts, "\n- ")
 			}
+			auditBlock := sandbox.FormatAuditReport(auditRep)
 			libHint := "LIBRERIAS: py:paquete"
 			switch langTag {
 			case "go":
@@ -111,14 +127,14 @@ func (a *app) repairAndVerifyLoop(
 				libHint = "LIBRERIAS: ninguna (indica el ajuste en bash/sh)"
 			}
 			repairPrompt := fmt.Sprintf(
-				"El script %q (lenguaje: %s) falló en el sandbox (intento %d).\n"+
+				"El script %q (lenguaje: %s) falló en el sandbox (intento %d).\n%s\n"+
 					"Código salida: %d\nError: %s\nSalida:\n%s%s\n\n"+
 					"Código actual:\n```\n%s\n```\n\n"+
 					"Responde exactamente así:\n"+
 					"1) Si falta instalar un paquete externo, escribe una línea: %s (separados por coma si son varios).\n"+
-					"2) Explica en 1-2 frases la causa exacta y qué cambiaste para no repetir el fallo.\n"+
+					"2) Explica en 1-2 frases en lenguaje llano qué falló exactamente y cómo lo arreglaste para no repetirlo.\n"+
 					"3) Si hay que modificar el archivo, entrega el script COMPLETO corregido dentro de un único bloque ``` ... ```.",
-				task.Script, firstNonEmpty(langTag, "desconocido"), round,
+				task.Script, firstNonEmpty(langTag, "desconocido"), round, auditBlock,
 				runRes.ExitCode, errSummary, runRes.Output, historyBlock, scriptContent, libHint,
 			)
 			repairMsgs := []llama.Message{
@@ -226,35 +242,87 @@ func (a *app) repairAndVerifyLoop(
 			MaxOutputChars: cfgSnapshot.SandboxMaxOutputChars,
 		})
 
-		if runRes.ExitCode == 0 && runRes.Err == nil {
-			a.logEvent("SANDBOX_VERIFIED", fmt.Sprintf("script=%s exit=0 dur=%s", task.Script, runRes.Duration.Round(time.Millisecond)))
-			a.emitLog(msgOK, fmt.Sprintf("¡Verificado! %s funcionó (%s): %s", task.Script, runRes.Duration.Round(time.Millisecond), truncateOneLine(runRes.Output, 180)))
+		verAudit := sandbox.AnalyzeOutput(task.Script, runRes.ExitCode, runRes.Output, errTextOf(runRes))
+		if !verAudit.HasFailures() {
+			a.logEvent("SANDBOX_VERIFIED", fmt.Sprintf("script=%s exit=0 dur=%s ok=%d", task.Script, runRes.Duration.Round(time.Millisecond), verAudit.PassedCount))
+			a.emitLog(msgOK, fmt.Sprintf("¡Verificado! %s funcionó (%s) · %s", task.Script, runRes.Duration.Round(time.Millisecond), verAudit.SummaryLine))
 			task.Status = "ok"
-			task.Result = "OK tras reparación: " + truncateOneLine(runRes.Output, 140)
+			task.Result = "OK tras reparación: " + verAudit.SummaryLine
 			_ = a.planStore.Save(plan)
 			a.emit(uiEvent{kind: evReloadPlan})
-			saveMemoryPrompt(shortErr, "Verificado OK tras: "+strings.Join(actionNotes, "; "))
-			return true, fmt.Sprintf("Script %s verificado OK tras reparación (%s). Acciones: %s\nSalida:\n%s",
-				task.Script, runRes.Duration.Round(time.Millisecond), strings.Join(actionNotes, ", "), runRes.Output)
+			solSummary := "Verificado OK tras: " + strings.Join(actionNotes, "; ")
+			saveMemoryPrompt(shortErr, solSummary)
+
+			if a.truth != nil {
+				// Si había un fallo oculto (exit=0 pero con errores), guardarlo AUTOMÁTICAMENTE en Verdad (queda sin leer para avisar).
+				if hadHiddenFailure {
+					detail := fmt.Sprintf("Qué se encontró (fallo oculto aunque exit=0):\n%s\n\nCómo se arregló:\n%s\n\nVerificación final:\n%s",
+						hiddenDetail, solSummary, verAudit.SummaryLine)
+					if _, ok := a.saveTruthWithCheck(workCtx, truth.Entry{
+						RoleAccess: "todos",
+						Lang:       firstNonEmpty(langTag, "general"),
+						Kind:       truth.KindHiddenFix,
+						Title:      "Fallo oculto arreglado: " + task.Script,
+						Script:     task.Script,
+						Result:     detail,
+						Tags:       []string{"fallo_oculto", "verificado", langTag},
+						Reviewed:   false,
+					}, true, false); ok {
+						a.logEvent("TRUTH_HIDDEN_AUTO", "script="+task.Script)
+						a.emitLog(msgWarn, fmt.Sprintf("Aviso: se registró automáticamente el fallo oculto arreglado en Verdad (%s).", task.Script))
+					}
+				} else {
+					// Guardar también qué falló y cómo se resolvió (no solo que terminó en verde).
+					detail := fmt.Sprintf("Qué falló:\n%s\n\nCómo se resolvió:\n%s\n\nVerificación final:\n%s\n%s",
+						firstProblem, solSummary, verAudit.SummaryLine, truncateOneBlock(runRes.Output, 500))
+					if a.askConfirm(workCtx, "Guardar fallo resuelto en Verdad", fmt.Sprintf("%s -> %s", task.Script, truncateOneLine(solSummary, 140)), "S: Guardar", "N: Omitir") {
+						a.saveTruthWithCheck(workCtx, truth.Entry{
+							RoleAccess: "todos",
+							Lang:       firstNonEmpty(langTag, "general"),
+							Kind:       truth.KindFailure,
+							Title:      "Fallo resuelto: " + task.Script,
+							Script:     task.Script,
+							Result:     detail,
+							Tags:       []string{"fallo_resuelto", "probado", langTag},
+							Reviewed:   true,
+						}, true, true)
+					}
+				}
+			}
+			return true, fmt.Sprintf("%s\n%s\nAcciones: %s\nSalida:\n%s",
+				sandbox.FormatAuditReport(verAudit), verAudit.SummaryLine, strings.Join(actionNotes, ", "), runRes.Output)
 		}
 
-		newErr := truncateOneLine(firstNonEmpty(errTextOf(runRes), runRes.Output), 160)
-		a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=%d err=%s", task.Script, runRes.ExitCode, truncateOneLine(newErr, 100)))
-		a.emitLog(msgWarn, fmt.Sprintf("%s aún falla (código %d): %s", task.Script, runRes.ExitCode, newErr))
+		newErr := truncateOneLine(firstNonEmpty(verAudit.SummaryLine, firstNonEmpty(errTextOf(runRes), runRes.Output)), 160)
+		a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=%d ok=%d fail=%d err=%s", task.Script, runRes.ExitCode, verAudit.PassedCount, verAudit.FailedCount, truncateOneLine(newErr, 100)))
+		a.emitLog(msgWarn, sandbox.FormatAuditReport(verAudit))
 		attempts = append(attempts, fmt.Sprintf("Error '%s' -> se aplicó [%s] -> nuevo error '%s'", shortErr, strings.Join(actionNotes, ", "), newErr))
 		if len(attempts) > 4 {
 			attempts = attempts[len(attempts)-4:]
 		}
 	}
 
-	finalErr := truncateOneLine(firstNonEmpty(errTextOf(runRes), runRes.Output), 160)
+	finalAudit := sandbox.AnalyzeOutput(task.Script, runRes.ExitCode, runRes.Output, errTextOf(runRes))
+	finalErr := truncateOneLine(firstNonEmpty(finalAudit.SummaryLine, firstNonEmpty(errTextOf(runRes), runRes.Output)), 160)
 	task.Status = "error"
 	task.Result = finalErr
 	_ = a.planStore.Save(plan)
 	a.emit(uiEvent{kind: evReloadPlan})
 	if lastDiagnosis != "" {
 		saveMemoryPrompt(finalErr, truncateOneLine(lastDiagnosis, 240))
+		// Guardar registro de fallo no resuelto si el usuario acepta (evita volver a tropezar).
+		if a.truth != nil && a.askConfirm(workCtx, "Guardar fallo abierto en Verdad", fmt.Sprintf("%s · %s", task.Script, truncateOneLine(finalErr, 120)), "S: Guardar", "N: Omitir") {
+			a.saveTruthWithCheck(workCtx, truth.Entry{
+				RoleAccess: "todos",
+				Lang:       firstNonEmpty(langTag, "general"),
+				Kind:       truth.KindFailure,
+				Title:      "Fallo pendiente: " + task.Script,
+				Script:     task.Script,
+				Result:     fmt.Sprintf("Qué pasó:\n%s\n\nDiagnóstico del modelo:\n%s", sandbox.FormatAuditReport(finalAudit), truncateOneBlock(lastDiagnosis, 600)),
+				Tags:       []string{"fallo", "pendiente", langTag},
+				Reviewed:   true,
+			}, true, true)
+		}
 	}
-	return false, fmt.Sprintf("Script %s sigue fallando (código %d): %s\nSalida:\n%s",
-		task.Script, runRes.ExitCode, errTextOf(runRes), runRes.Output)
+	return false, fmt.Sprintf("%s\nSalida:\n%s", sandbox.FormatAuditReport(finalAudit), runRes.Output)
 }

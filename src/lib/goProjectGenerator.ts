@@ -10,6 +10,9 @@ import readmeRaw from '../../gollama/README.md?raw';
 import websearchGoRaw from '../../gollama/internal/websearch/search.go?raw';
 import sandboxGoRaw from '../../gollama/internal/sandbox/runner.go?raw';
 import sandboxEnvGoRaw from '../../gollama/internal/sandbox/env.go?raw';
+import sandboxAuditGoRaw from '../../gollama/internal/sandbox/audit.go?raw';
+import truthStoreGoRaw from '../../gollama/internal/truth/store.go?raw';
+import truthRelationsGoRaw from '../../gollama/internal/truth/relations.go?raw';
 import plannerGoRaw from '../../gollama/internal/planner/plan.go?raw';
 import tuiPkgGoRaw from '../../gollama/internal/tui/tui.go?raw';
 import tuiKeysGoRaw from '../../gollama/internal/tui/keys.go?raw';
@@ -18,6 +21,7 @@ import tuiWinGoRaw from '../../gollama/internal/tui/term_windows.go?raw';
 import tuiEventLogGoRaw from '../../gollama/internal/tui/eventlog.go?raw';
 import tuiSessionsGoRaw from '../../gollama/internal/tui/sessions.go?raw';
 import tuiSandboxPanelGoRaw from '../../gollama/internal/tui/sandbox_panel.go?raw';
+import tuiTruthPanelGoRaw from '../../gollama/internal/tui/truth_panel.go?raw';
 import tuiLoopRepairGoRaw from '../../gollama/internal/tui/loop_repair.go?raw';
 import tuiFeaturesGoRaw from '../../gollama/internal/tui/features.go?raw';
 
@@ -1185,8 +1189,26 @@ export function generateGoProject(
     {
       path: 'internal/sandbox/env.go',
       language: 'go',
-      description: 'Gestión segura de entornos Python (.venv/pip) y Go (go.mod/go get/tidy/vet/test/build) con validación y detección de librerías faltantes.',
+      description: 'Gestión segura de entornos Python (.venv/pip), Go (go.mod/go get/tidy/vet/test/build) y JS/TS (npm) con validación y detección de librerías faltantes.',
       content: sandboxEnvGoRaw,
+    },
+    {
+      path: 'internal/sandbox/audit.go',
+      language: 'go',
+      description: 'Analizador exhaustivo de salidas de pruebas/scripts que cuenta casos OK/FALLOS y detecta fallos ocultos incluso con exit=0.',
+      content: sandboxAuditGoRaw,
+    },
+    {
+      path: 'internal/truth/store.go',
+      language: 'go',
+      description: 'Memoria de Verdad en volúmenes SQLite de 5 MB (rotación automática, respaldo JSON, historia de ediciones, votos, fecha, éxitos y fallos).',
+      content: truthStoreGoRaw,
+    },
+    {
+      path: 'internal/truth/relations.go',
+      language: 'go',
+      description: 'Detección de duplicados y contradicciones, priorización de notas probadas/útiles por rol y exportación/importación en texto plano (.txt).',
+      content: truthRelationsGoRaw,
     },
     {
       path: 'internal/planner/plan.go',
@@ -1235,6 +1257,12 @@ export function generateGoProject(
       language: 'go',
       description: 'Explorador de scripts en sandbox con revisión, mejora, vista diff, respaldo .bak y deshacer.',
       content: tuiSandboxPanelGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+    {
+      path: 'internal/tui/truth_panel.go',
+      language: 'go',
+      description: 'Panel revisor/editor clicable de Memoria de Verdad (volúmenes de 5 MB, roles, búsqueda, edición) y comando /auditar.',
+      content: tuiTruthPanelGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
     {
       path: 'internal/tui/loop_repair.go',
