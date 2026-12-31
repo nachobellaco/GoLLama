@@ -637,7 +637,7 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 				a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, pipOpts, goOpts, lib[0], op, lib[1])
 			}
 
-			improved := extractFirstCodeBlock(res.Text)
+			improved := extractBestScriptBlock(res.Text)
 			if improved == "" {
 				a.emitLog(msgWarn, "El modelo no devolvió un bloque ``` con código completo; no se modificó el archivo.")
 				a.emit(uiEvent{kind: evDone})

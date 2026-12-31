@@ -133,7 +133,7 @@ func (a *app) repairAndVerifyLoop(
 					"Responde exactamente así:\n"+
 					"1) Si falta instalar un paquete externo, escribe una línea: %s (separados por coma si son varios).\n"+
 					"2) Explica en 1-2 frases en lenguaje llano qué falló exactamente y cómo lo arreglaste para no repetirlo.\n"+
-					"3) Si hay que modificar el archivo, entrega el script COMPLETO corregido dentro de un único bloque ``` ... ```.",
+					"3) Si hay que modificar el archivo, entrega el script COMPLETO corregido dentro de UN ÚNICO bloque ``` ... ``` (NO pongas fragmentos ni ejemplos de código sueltos antes).",
 				task.Script, firstNonEmpty(langTag, "desconocido"), round, auditBlock,
 				runRes.ExitCode, errSummary, runRes.Output, historyBlock, scriptContent, libHint,
 			)
@@ -188,26 +188,33 @@ func (a *app) repairAndVerifyLoop(
 			}
 
 			// 2b) Aplicar código corregido con diff y respaldo .bak (siempre con confirmación [S/N]).
-			if fixedCode := extractFirstCodeBlock(repRes.Text); fixedCode != "" {
-				diffText, added, removed := sandbox.BuildDiffSummary(scriptContent, fixedCode, 14)
-				if added > 0 || removed > 0 {
-					a.emitLog(msgSystem, fmt.Sprintf("=== DIFF %s (+%d / -%d líneas) ===\n%s", task.Script, added, removed, diffText))
-					desc := fmt.Sprintf("%s (+%d / -%d líneas, guarda respaldo .bak)", task.Script, added, removed)
-					if a.askConfirm(workCtx, "Aplicar corrección en sandbox", desc, "S: Aplicar (.bak)", "N: Cancelar") {
-						if written, bak, wErr := sandbox.WriteSafeScriptWithBackup(safeRoot, task.Script, fixedCode, cfgSnapshot.SandboxAllowedExt); wErr == nil {
-							a.logEvent("SANDBOX_FIX", fmt.Sprintf("script=%s bak=%s +%d -%d", written, bak, added, removed))
-							a.emitLog(msgOK, fmt.Sprintf("Corrección aplicada en %s (respaldo: %s)", written, filepath.Base(bak)))
-							acted = true
-							actionNotes = append(actionNotes, fmt.Sprintf("Parche aplicado (+%d/-%d)", added, removed))
+			if fixedCode := extractBestScriptBlock(repRes.Text); fixedCode != "" {
+				origNonEmpty := countNonEmptyLines(scriptContent)
+				newNonEmpty := countNonEmptyLines(fixedCode)
+				if origNonEmpty >= 10 && newNonEmpty*10 < origNonEmpty*4 {
+					a.logEvent("SANDBOX_FIX_SKIP", fmt.Sprintf("script=%s orig=%d new=%d motivo=fragmento_parcial", task.Script, origNonEmpty, newNonEmpty))
+					a.emitLog(msgWarn, fmt.Sprintf("Se ignoró un fragmento parcial (%d líneas frente a %d originales) para no destruir %s. Revisa el código o restaura %s.bak desde [F4 Sandbox].", newNonEmpty, origNonEmpty, task.Script, task.Script))
+				} else {
+					diffText, added, removed := sandbox.BuildDiffSummary(scriptContent, fixedCode, 14)
+					if added > 0 || removed > 0 {
+						a.emitLog(msgSystem, fmt.Sprintf("=== DIFF %s (+%d / -%d líneas) ===\n%s", task.Script, added, removed, diffText))
+						desc := fmt.Sprintf("%s (+%d / -%d líneas, guarda respaldo .bak)", task.Script, added, removed)
+						if a.askConfirm(workCtx, "Aplicar corrección en sandbox", desc, "S: Aplicar (.bak)", "N: Cancelar") {
+							if written, bak, wErr := sandbox.WriteSafeScriptWithBackup(safeRoot, task.Script, fixedCode, cfgSnapshot.SandboxAllowedExt); wErr == nil {
+								a.logEvent("SANDBOX_FIX", fmt.Sprintf("script=%s bak=%s +%d -%d", written, bak, added, removed))
+								a.emitLog(msgOK, fmt.Sprintf("Corrección aplicada en %s (respaldo: %s)", written, filepath.Base(bak)))
+								acted = true
+								actionNotes = append(actionNotes, fmt.Sprintf("Parche aplicado (+%d/-%d)", added, removed))
+							} else {
+								a.logEvent("SANDBOX_ERROR", wErr.Error())
+								a.emitLog(msgError, fmt.Sprintf("No se pudo guardar corrección: %v", wErr))
+							}
 						} else {
-							a.logEvent("SANDBOX_ERROR", wErr.Error())
-							a.emitLog(msgError, fmt.Sprintf("No se pudo guardar corrección: %v", wErr))
+							a.emitLog(msgSystem, "Corrección cancelada por el usuario.")
 						}
 					} else {
-						a.emitLog(msgSystem, "Corrección cancelada por el usuario.")
+						a.emitLog(msgWarn, "El código propuesto es idéntico al actual; no se sobrescribió.")
 					}
-				} else {
-					a.emitLog(msgWarn, "El código propuesto es idéntico al actual; no se sobrescribió.")
 				}
 			}
 		}

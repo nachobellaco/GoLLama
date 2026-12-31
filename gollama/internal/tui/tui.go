@@ -498,11 +498,19 @@ func (a *app) addLog(kind msgKind, text string) {
 }
 
 func (a *app) appendStreamDelta(delta string) {
-	if len(a.messages) == 0 || a.messages[len(a.messages)-1].kind != msgAssistant {
-		a.messages = append(a.messages, chatLine{kind: msgAssistant, prefix: "IA > ", text: delta})
+	if len(a.messages) > 0 && a.messages[len(a.messages)-1].kind == msgAssistant {
+		a.messages[len(a.messages)-1].text += delta
 		return
 	}
-	a.messages[len(a.messages)-1].text += delta
+	if a.busy {
+		for i := len(a.messages) - 1; i >= 0 && i >= len(a.messages)-8; i-- {
+			if a.messages[i].kind == msgAssistant {
+				a.messages[i].text += delta
+				return
+			}
+		}
+	}
+	a.messages = append(a.messages, chatLine{kind: msgAssistant, prefix: "IA > ", text: delta})
 }
 
 func (a *app) reloadPlan() {
@@ -2327,6 +2335,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 		executedScripts := make(map[string]bool)
 		lastScriptSummary := ""
 		lastScriptName := ""
+		lastScriptFailed := false
 
 		for i := range plan.Tasks {
 			if executed >= maxLoops {
@@ -2394,6 +2403,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 						if !auditRep.HasFailures() {
 							lastScriptSummary = fmt.Sprintf("%s\nSalida:\n%s", sandbox.FormatAuditReport(auditRep), runRes.Output)
 							if auditRep.IsProven() {
+								lastScriptFailed = false
 								a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=0 ok=%d dur=%s", task.Script, auditRep.PassedCount, runRes.Duration.Round(time.Millisecond)))
 								a.emitLog(msgOK, fmt.Sprintf("Script VERIFICADO (%s) · %s\nSalida real:\n%s", runRes.Duration.Round(time.Millisecond), auditRep.SummaryLine, outPreview))
 								task.Status = "ok"
@@ -2414,6 +2424,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 									}, true, true)
 								}
 							} else {
+								lastScriptFailed = true
 								a.logEvent("SANDBOX_UNVERIFIED", fmt.Sprintf("script=%s exit=0 ok=0 warn=%d dur=%s", task.Script, len(auditRep.WarningLines), runRes.Duration.Round(time.Millisecond)))
 								a.emitLog(msgWarn, fmt.Sprintf("Ejecución SIN PRUEBAS (%s) · %s\nSalida real:\n%s", runRes.Duration.Round(time.Millisecond), auditRep.SummaryLine, outPreview))
 								a.emitLog(msgWarn, "No se ofrece guardar como [PROBADO] porque no se detectaron asserts ni tests automáticos (ok=0). Revisa la salida real.")
@@ -2437,11 +2448,13 @@ func (a *app) startExecutionLoop(rawArgs string) {
 							truncateOneLine(firstNonEmpty(auditRep.SummaryLine, firstNonEmpty(errSummary, runRes.Output)), 100)))
 						a.emitLog(msgError, sandbox.FormatAuditReport(auditRep)+"\nSalida real:\n"+outPreview)
 
-						_, lastScriptSummary = a.repairAndVerifyLoop(
+						fixedOK, repSummary := a.repairAndVerifyLoop(
 							workCtx, &cfgSnapshot, pipOpts, goOpts, safeRoot,
 							plan, task, roleClient, roleProfile, roleSlot, memBlock,
 							runRes, &executed, maxLoops, sleepDur,
 						)
+						lastScriptFailed = !fixedOK
+						lastScriptSummary = repSummary
 
 						if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
 							a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Enfriando %s...", sleepDur)})
@@ -2466,6 +2479,9 @@ func (a *app) startExecutionLoop(rawArgs string) {
 					}
 				}
 				taskPrompt += "\n\nResultado real del sandbox:\n" + lastScriptSummary
+				if lastScriptFailed {
+					taskPrompt += "\n\nATENCIÓN CRÍTICA: El sandbox YA FALLÓ o quedó SIN PRUEBAS válidas. NO puedes aprobar el script como OK; explica el fallo en lenguaje llano."
+				}
 				taskPrompt += "\n\nInstrucciones OBLIGATORIAS de revisión:\n" +
 					"- Empieza EXACTAMENTE con 'VEREDICTO: OK' (solo si cada caso en la salida real coincide exactamente con el objetivo) o 'VEREDICTO: FALLO' (si algún caso está mal, falta o no hubo asserts reales).\n" +
 					"- Compara línea por línea la salida real con cada caso pedido en el objetivo.\n" +
@@ -2522,18 +2538,22 @@ func (a *app) startExecutionLoop(rawArgs string) {
 				a.emit(uiEvent{kind: evAddTokens, modelSlot: roleSlot, tokens: tt})
 				a.emit(uiEvent{kind: evEndStream, text: fmt.Sprintf("[tarea #%d · %s · ent: %s%d · sal: %s%d · total: %s%d tok]", task.ID, role, tTilde, tp, tTilde, tg, tTilde, tt)})
 				upperRes := strings.ToUpper(res.Text)
-				if isReviewTask && strings.Contains(upperRes, "VEREDICTO: FALLO") {
+				if isReviewTask && (lastScriptFailed || strings.Contains(upperRes, "VEREDICTO: FALLO")) {
 					task.Status = "error"
-					task.Result = "Revisión marcó FALLO: " + truncateOneLine(res.Text, 140)
-					a.logEvent("REVIEW_FAIL", fmt.Sprintf("tarea=%d script=%s", task.ID, lastScriptName))
-					a.emitLog(msgError, fmt.Sprintf("El revisor detectó FALLO lógico en %s — no se considera verificado.", firstNonEmpty(lastScriptName, "el script")))
+					if lastScriptFailed {
+						task.Result = "Sandbox falló / sin pruebas — el revisor no puede aprobarlo: " + truncateOneLine(res.Text, 120)
+					} else {
+						task.Result = "Revisión marcó FALLO: " + truncateOneLine(res.Text, 140)
+					}
+					a.logEvent("REVIEW_FAIL", fmt.Sprintf("tarea=%d script=%s sandbox_failed=%v", task.ID, lastScriptName, lastScriptFailed))
+					a.emitLog(msgError, fmt.Sprintf("No verificado: %s falló en el sandbox o la revisión marcó FALLO (no se da por bueno aunque el modelo diga OK).", firstNonEmpty(lastScriptName, "el script")))
 				} else {
 					task.Status = "ok"
 					task.Result = truncateOneLine(res.Text, 160)
 				}
 
 				if task.Script != "" && cfgSnapshot.SandboxEnabled {
-					if codeBlock := extractFirstCodeBlock(res.Text); codeBlock != "" {
+					if codeBlock := extractBestScriptBlock(res.Text); codeBlock != "" {
 						targetInfo := fmt.Sprintf("%s/%s (%d bytes)", cfgSnapshot.SandboxDir, task.Script, len(codeBlock))
 						if a.askConfirm(workCtx, "Guardar script en sandbox", targetInfo, "S: Guardar", "N: Cancelar") {
 							safeRoot, rootErr := sandbox.ResolveSafeRoot(cfgSnapshot.SandboxDir)
@@ -3633,6 +3653,64 @@ func extractFirstCodeBlock(text string) string {
 		return ""
 	}
 	return strings.TrimSpace(m[1]) + "\n"
+}
+
+// extractBestScriptBlock elige el bloque completo de script corregido (evita tomar fragmentos de 2 líneas
+// que el modelo ponga antes del archivo completo).
+func extractBestScriptBlock(text string) string {
+	matches := reCodeFence.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	if len(matches) == 1 {
+		b := strings.TrimSpace(text[matches[0][2]:matches[0][3]])
+		if b == "" {
+			return ""
+		}
+		return b + "\n"
+	}
+	best := ""
+	bestAfterMarker := ""
+	markers := []string{"script corregido", "código corregido", "codigo corregido", "archivo completo", "código completo", "codigo completo", "script completo"}
+	for _, idx := range matches {
+		block := strings.TrimSpace(text[idx[2]:idx[3]])
+		if block == "" {
+			continue
+		}
+		if len(block) > len(best) {
+			best = block
+		}
+		// Revisar los 120 caracteres previos por si el modelo etiquetó explícitamente el bloque final completo.
+		start := idx[0] - 120
+		if start < 0 {
+			start = 0
+		}
+		ctxLow := strings.ToLower(text[start:idx[0]])
+		for _, mk := range markers {
+			if strings.Contains(ctxLow, mk) && len(block) >= len(bestAfterMarker) {
+				bestAfterMarker = block
+				break
+			}
+		}
+	}
+	// Solo priorizar el bloque etiquetado si también tiene un tamaño razonable (al menos 50% del más grande).
+	if bestAfterMarker != "" && len(bestAfterMarker)*2 >= len(best) {
+		return bestAfterMarker + "\n"
+	}
+	if best == "" {
+		return ""
+	}
+	return best + "\n"
+}
+
+func countNonEmptyLines(s string) int {
+	n := 0
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	return n
 }
 
 func extractDirectURLIntent(prompt string) (targetURL, question string, ok bool) {
