@@ -269,7 +269,13 @@ func parseSuggestedLibs(text string) [][2]string {
 				lang = strings.ToLower(strings.TrimSpace(tok[:idx]))
 				pkg = strings.TrimSpace(tok[idx+1:])
 			}
-			if (lang != "py" && lang != "go") || pkg == "" {
+			switch lang {
+			case "python":
+				lang = "py"
+			case "node", "npm", "ts":
+				lang = "js"
+			}
+			if (lang != "py" && lang != "go" && lang != "js") || pkg == "" {
 				continue
 			}
 			key := lang + ":" + pkg
@@ -335,11 +341,11 @@ func (a *app) startSandboxEnvAction(lang, op, arg string) {
 	}()
 }
 
-func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pipOpts sandbox.PipOptions, goOpts sandbox.GoEnvOptions, lang, op, arg string) {
+func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pipOpts sandbox.PipOptions, goOpts sandbox.GoEnvOptions, lang, op, arg string) bool {
 	confirmCmd := func(title, cmdDesc string) bool {
 		return a.askConfirm(workCtx, title, cmdDesc, "S: Ejecutar", "N: Cancelar")
 	}
-	reportRes := func(tag string, res sandbox.EnvResult) {
+	reportRes := func(tag string, res sandbox.EnvResult) bool {
 		a.logEvent("SANDBOX_ENV", fmt.Sprintf("%s cmd=%q exit=%d dur=%s", tag, res.Command, res.ExitCode, res.Duration.Round(time.Millisecond)))
 		if res.ExitCode == 0 && res.Err == nil {
 			out := res.Output
@@ -347,13 +353,14 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 				out = "(sin salida)"
 			}
 			a.emitLog(msgOK, fmt.Sprintf("[%s OK · %s]\n%s", res.Command, res.Duration.Round(time.Millisecond), truncateOneBlock(out, 1800)))
-		} else {
-			errMsg := ""
-			if res.Err != nil {
-				errMsg = res.Err.Error()
-			}
-			a.emitLog(msgError, fmt.Sprintf("[%s FAIL exit=%d] %s\n%s", res.Command, res.ExitCode, errMsg, truncateOneBlock(res.Output, 1800)))
+			return true
 		}
+		errMsg := ""
+		if res.Err != nil {
+			errMsg = res.Err.Error()
+		}
+		a.emitLog(msgError, fmt.Sprintf("[%s FAIL exit=%d] %s\n%s", res.Command, res.ExitCode, errMsg, truncateOneBlock(res.Output, 1800)))
+		return false
 	}
 
 	switch lang {
@@ -362,15 +369,15 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 		case "venv":
 			if !confirmCmd("Crear entorno Python", fmt.Sprintf("python3 -m venv .venv en %s", sbDir)) {
 				a.emitLog(msgSystem, "Creación de .venv cancelada.")
-				return
+				return false
 			}
 			a.emit(uiEvent{kind: evStatus, status: "Creando sandbox/.venv..."})
-			reportRes("py_venv", sandbox.CreatePythonVenv(workCtx, sbDir))
+			return reportRes("py_venv", sandbox.CreatePythonVenv(workCtx, sbDir))
 		case "install":
 			pkg, err := sandbox.ValidatePySpec(arg, pipOpts.AllowHTTP)
 			if err != nil {
 				a.emitLog(msgError, err.Error())
-				return
+				return false
 			}
 			extra := ""
 			if pipOpts.IndexURL != "" {
@@ -382,32 +389,32 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 			if !sandbox.PythonStatus(sbDir).HasVenv {
 				if !confirmCmd("Crear .venv e instalar paquete", fmt.Sprintf("1) python3 -m venv .venv   2) pip install %s%s (en %s)", pkg, extra, sbDir)) {
 					a.emitLog(msgSystem, "Instalación cancelada.")
-					return
+					return false
 				}
 				a.emit(uiEvent{kind: evStatus, status: "Creando sandbox/.venv..."})
 				vRes := sandbox.CreatePythonVenv(workCtx, sbDir)
-				reportRes("py_venv", vRes)
-				if vRes.ExitCode != 0 || vRes.Err != nil {
-					return
+				if !reportRes("py_venv", vRes) {
+					return false
 				}
 			} else if !confirmCmd("Instalar librería Python", fmt.Sprintf("pip install %s%s (sandbox/.venv)", pkg, extra)) {
 				a.emitLog(msgSystem, "Instalación cancelada.")
-				return
+				return false
 			}
 			a.emit(uiEvent{kind: evStatus, status: "pip install " + pkg + "..."})
-			reportRes("py_pip_install", sandbox.PipInstallWithOptions(workCtx, sbDir, pkg, pipOpts))
+			return reportRes("py_pip_install", sandbox.PipInstallWithOptions(workCtx, sbDir, pkg, pipOpts))
 		case "list":
-			reportRes("py_pip_list", sandbox.PipList(workCtx, sbDir))
+			return reportRes("py_pip_list", sandbox.PipList(workCtx, sbDir))
 		case "freeze":
 			if !confirmCmd("Guardar requirements.txt", fmt.Sprintf("pip freeze > %s/requirements.txt", sbDir)) {
 				a.emitLog(msgSystem, "Cancelado.")
-				return
+				return false
 			}
 			res, reqPath := sandbox.PipFreezeSave(workCtx, sbDir)
-			reportRes("py_freeze", res)
+			ok := reportRes("py_freeze", res)
 			if reqPath != "" && res.Err == nil {
 				a.emitLog(msgOK, "Guardado en: "+reqPath)
 			}
+			return ok
 		}
 	case "go":
 		switch op {
@@ -418,14 +425,14 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 			}
 			if !confirmCmd("Inicializar go.mod", fmt.Sprintf("go mod init %s (en %s)", mod, sbDir)) {
 				a.emitLog(msgSystem, "go mod init cancelado.")
-				return
+				return false
 			}
-			reportRes("go_mod_init", sandbox.GoModInit(workCtx, sbDir, mod))
+			return reportRes("go_mod_init", sandbox.GoModInit(workCtx, sbDir, mod))
 		case "get":
 			pkg, err := sandbox.ValidateGoModule(arg)
 			if err != nil {
 				a.emitLog(msgError, err.Error())
-				return
+				return false
 			}
 			extra := ""
 			if strings.TrimSpace(goOpts.Proxy) != "" {
@@ -437,19 +444,18 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 			if !sandbox.GoStatus(sbDir).HasGoMod {
 				if !confirmCmd("Inicializar go.mod + go get", fmt.Sprintf("1) go mod init sandbox   2) go get %s%s (en %s)", pkg, extra, sbDir)) {
 					a.emitLog(msgSystem, "go get cancelado.")
-					return
+					return false
 				}
 				initRes := sandbox.GoModInit(workCtx, sbDir, "sandbox")
-				reportRes("go_mod_init", initRes)
-				if initRes.ExitCode != 0 || initRes.Err != nil {
-					return
+				if !reportRes("go_mod_init", initRes) {
+					return false
 				}
 			} else if !confirmCmd("Instalar librería Go", fmt.Sprintf("go get %s%s (en %s)", pkg, extra, sbDir)) {
 				a.emitLog(msgSystem, "go get cancelado.")
-				return
+				return false
 			}
 			a.emit(uiEvent{kind: evStatus, status: "go get " + pkg + "..."})
-			reportRes("go_get", sandbox.GoGetWithOptions(workCtx, sbDir, pkg, goOpts))
+			return reportRes("go_get", sandbox.GoGetWithOptions(workCtx, sbDir, pkg, goOpts))
 		case "tidy", "build":
 			extra := ""
 			if op == "tidy" && strings.TrimSpace(goOpts.Proxy) != "" {
@@ -460,13 +466,28 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 			}
 			if !confirmCmd("Ejecutar go "+op, fmt.Sprintf("go %s%s (en %s)", op, extra, sbDir)) {
 				a.emitLog(msgSystem, "Cancelado.")
-				return
+				return false
 			}
-			reportRes("go_"+op, sandbox.GoSandboxCmdWithOptions(workCtx, sbDir, op, goOpts))
+			return reportRes("go_"+op, sandbox.GoSandboxCmdWithOptions(workCtx, sbDir, op, goOpts))
 		case "vet", "test":
-			reportRes("go_"+op, sandbox.GoSandboxCmdWithOptions(workCtx, sbDir, op, goOpts))
+			return reportRes("go_"+op, sandbox.GoSandboxCmdWithOptions(workCtx, sbDir, op, goOpts))
+		}
+	case "js":
+		if op == "install" {
+			pkg, err := sandbox.ValidateNpmPackage(arg)
+			if err != nil {
+				a.emitLog(msgError, err.Error())
+				return false
+			}
+			if !confirmCmd("Instalar paquete npm (JS/TS)", fmt.Sprintf("npm install --no-audit --no-fund %s (en %s)", pkg, sbDir)) {
+				a.emitLog(msgSystem, "npm install cancelado.")
+				return false
+			}
+			a.emit(uiEvent{kind: evStatus, status: "npm install " + pkg + "..."})
+			return reportRes("npm_install", sandbox.NpmInstall(workCtx, sbDir, pkg))
 		}
 	}
+	return false
 }
 
 // startSandboxReviewOrImprove ejecuta el script (opcional), acepta instrucción personalizada para mejorar,

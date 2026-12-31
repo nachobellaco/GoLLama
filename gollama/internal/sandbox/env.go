@@ -18,10 +18,12 @@ var (
 	rePyPkgName     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-\[\]=<>!~]*$`)
 	reTrustedHost   = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
 	reGoHostPattern = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]/*_]+$`)
-	reGoModPath     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-/@]*$`)
-	rePyMissingMod  = regexp.MustCompile(`ModuleNotFoundError:\s*No module named\s*['"]([A-Za-z0-9_.-]+)['"]`)
-	reGoMissingPkg  = regexp.MustCompile(`no required module provides package\s+([A-Za-z0-9._\-/]+)`)
-	reGoFindErr     = regexp.MustCompile(`cannot find package\s+"([^"]+)"`)
+	reGoModPath    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-/@]*$`)
+	reNpmPkgName   = regexp.MustCompile(`^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9][A-Za-z0-9._\-@]*$`)
+	rePyMissingMod = regexp.MustCompile(`ModuleNotFoundError:\s*No module named\s*['"]([A-Za-z0-9_.-]+)['"]`)
+	reGoMissingPkg = regexp.MustCompile(`no required module provides package\s+([A-Za-z0-9._\-/]+)`)
+	reGoFindErr    = regexp.MustCompile(`cannot find package\s+"([^"]+)"`)
+	reJsMissingMod = regexp.MustCompile(`Cannot find (?:module|package)\s+['"]([^'"]+)['"]`)
 )
 
 // PipOptions configura el repositorio Python opcional leído desde .env.
@@ -432,7 +434,32 @@ func ValidateGoModule(raw string) (string, error) {
 	return mod, nil
 }
 
-// DetectMissingDependency intenta detectar un módulo faltante en la salida de error de Python o Go.
+// ScriptLang devuelve el identificador corto del lenguaje según la extensión del script.
+func ScriptLang(scriptPath string) string {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(scriptPath))) {
+	case ".py":
+		return "py"
+	case ".go":
+		return "go"
+	case ".js", ".mjs", ".cjs", ".ts", ".mts":
+		return "js"
+	case ".sh":
+		return "sh"
+	default:
+		return ""
+	}
+}
+
+// ValidateNpmPackage verifica que el nombre de paquete npm sea seguro (sin flags ni shell).
+func ValidateNpmPackage(raw string) (string, error) {
+	pkg := strings.TrimSpace(raw)
+	if pkg == "" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, " \t\r\n") || !reNpmPkgName.MatchString(pkg) {
+		return "", fmt.Errorf("paquete npm inválido: %q (ejemplo: axios o @types/node)", raw)
+	}
+	return pkg, nil
+}
+
+// DetectMissingDependency intenta detectar un módulo faltante en la salida de error de Python, Go o JS/TS.
 func DetectMissingDependency(output string) (lang, pkg string) {
 	if m := rePyMissingMod.FindStringSubmatch(output); len(m) >= 2 {
 		return "py", strings.TrimSpace(m[1])
@@ -442,6 +469,23 @@ func DetectMissingDependency(output string) (lang, pkg string) {
 	}
 	if m := reGoFindErr.FindStringSubmatch(output); len(m) >= 2 {
 		return "go", strings.TrimSpace(m[1])
+	}
+	if m := reJsMissingMod.FindStringSubmatch(output); len(m) >= 2 {
+		mod := strings.TrimSpace(m[1])
+		if strings.HasPrefix(mod, ".") || strings.HasPrefix(mod, "/") || strings.HasPrefix(mod, "node:") {
+			return "", ""
+		}
+		if strings.HasPrefix(mod, "@") {
+			parts := strings.SplitN(mod, "/", 3)
+			if len(parts) >= 2 {
+				return "js", parts[0] + "/" + parts[1]
+			}
+			return "js", mod
+		}
+		if idx := strings.IndexByte(mod, '/'); idx > 0 {
+			mod = mod[:idx]
+		}
+		return "js", mod
 	}
 	return "", ""
 }
@@ -650,4 +694,21 @@ func GoSandboxCmdWithOptions(ctx context.Context, safeRoot, sub string, opts GoE
 	default:
 		return EnvResult{ExitCode: -1, Err: fmt.Errorf("subcomando Go no permitido: %q", sub)}
 	}
+}
+
+// NpmInstall instala un paquete JS/TS validado dentro del directorio del sandbox (sin shell).
+func NpmInstall(ctx context.Context, safeRoot, rawPkg string) EnvResult {
+	root, err := ResolveSafeRoot(safeRoot)
+	if err != nil {
+		return EnvResult{ExitCode: -1, Err: err}
+	}
+	npmBin := findFirst("npm")
+	if npmBin == "" {
+		return EnvResult{ExitCode: -1, Err: errors.New("no se encontró el binario npm en el sistema")}
+	}
+	pkg, err := ValidateNpmPackage(rawPkg)
+	if err != nil {
+		return EnvResult{ExitCode: -1, Err: err}
+	}
+	return runEnvCmd(ctx, root, 120*time.Second, npmBin, "install", "--no-audit", "--no-fund", pkg)
 }

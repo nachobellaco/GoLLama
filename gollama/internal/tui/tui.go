@@ -2141,6 +2141,8 @@ func (a *app) startExecutionLoop(rawArgs string) {
 	workCtx, cancel := context.WithCancel(a.ctx)
 	a.taskCancel = cancel
 	cfgSnapshot := cloneConfig(a.cfg)
+	pipOpts := a.pipOptions()
+	goOpts := a.goOptions()
 
 	go func() {
 		defer cancel()
@@ -2279,62 +2281,11 @@ func (a *app) startExecutionLoop(rawArgs string) {
 						a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=%d err=%s", task.Script, runRes.ExitCode, truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 100)))
 						a.emitLog(msgError, fmt.Sprintf("Fallo en %s (código %d): %s", task.Script, runRes.ExitCode, truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 180)))
 
-						diagPrompt := fmt.Sprintf(
-							"El script %q falló al ejecutarse en el sandbox.\nCódigo de salida: %d\nError: %s\nSalida:\n%s\n\n"+
-								"Indica brevemente:\n1) Causa exacta del fallo.\n2) Solución concreta en una frase.\n3) Qué evitar en el futuro.",
-							task.Script, runRes.ExitCode, errSummary, runRes.Output,
+						_, lastScriptSummary = a.repairAndVerifyLoop(
+							workCtx, &cfgSnapshot, pipOpts, goOpts, safeRoot,
+							plan, task, roleClient, roleProfile, roleSlot, memBlock,
+							runRes, &executed, maxLoops, sleepDur,
 						)
-						diagMsgs := []llama.Message{
-							{Role: "system", Content: roleProfile.SystemText + memBlock},
-							{Role: "user", Content: diagPrompt},
-						}
-						a.emit(uiEvent{kind: evStartStream, prefix: "IA (diagnóstico) > "})
-						diagRes, diagErr := roleClient.ChatStream(workCtx, llama.ChatRequest{
-							Model:         roleProfile.Model,
-							Messages:      diagMsgs,
-							Stream:        true,
-							Temperature:   0.15,
-							TopP:          0.8,
-							MaxTokens:     700,
-							RepeatPenalty: 1.05,
-						}, func(delta string, _ llama.StreamChunk) error {
-							a.emit(uiEvent{kind: evDelta, text: delta})
-							return nil
-						})
-						if diagErr != nil && workCtx.Err() != nil {
-							a.emit(uiEvent{kind: evDone})
-							return
-						}
-						if diagErr == nil {
-							dp, dg, dt, dApprox := responseTokenStats(diagRes, diagMsgs, nil)
-							dTilde := ""
-							if dApprox {
-								dTilde = "~"
-							}
-							a.emit(uiEvent{kind: evAddTokens, modelSlot: roleSlot, tokens: dt})
-							a.emit(uiEvent{kind: evEndStream, text: fmt.Sprintf("[diagnóstico · ent: %s%d · sal: %s%d · total: %s%d tok]", dTilde, dp, dTilde, dg, dTilde, dt)})
-						}
-						task.Status = "error"
-						task.Result = truncateOneLine(errSummary+" "+runRes.Output, 160)
-						_ = a.planStore.Save(plan)
-						a.emit(uiEvent{kind: evReloadPlan})
-
-						if diagErr == nil && strings.TrimSpace(diagRes.Text) != "" {
-							errTxt := truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 140)
-							solTxt := truncateOneLine(diagRes.Text, 180)
-							if a.askConfirm(workCtx, "Guardar error en memoria", fmt.Sprintf("%s -> %s", errTxt, solTxt), "S: Guardar", "N: Omitir") {
-								tags := []string{"sandbox", "ejecucion", strings.TrimPrefix(strings.ToLower(filepath.Ext(task.Script)), ".")}
-								if saved, sErr := a.mem.Save("sandbox:"+task.Script, truncateOneLine(firstNonEmpty(errSummary, runRes.Output), 220), truncateOneLine(diagRes.Text, 320), tags); sErr == nil {
-									a.logEvent("MEMORY_SAVE", fmt.Sprintf("sandbox=%s id=%s", task.Script, saved.ID))
-									a.emitLog(msgOK, fmt.Sprintf("Error y solución guardados (%s).", saved.ID))
-								} else {
-									a.logEvent("ERROR", fmt.Sprintf("mem.Save sandbox: %v", sErr))
-									a.emitLog(msgError, fmt.Sprintf("No se pudo guardar en memoria: %v", sErr))
-								}
-							} else {
-								a.emitLog(msgSystem, "Guardado en memoria omitido.")
-							}
-						}
 
 						if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
 							a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Enfriando %s...", sleepDur)})

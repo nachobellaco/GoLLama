@@ -18,6 +18,7 @@ import tuiWinGoRaw from '../../gollama/internal/tui/term_windows.go?raw';
 import tuiEventLogGoRaw from '../../gollama/internal/tui/eventlog.go?raw';
 import tuiSessionsGoRaw from '../../gollama/internal/tui/sessions.go?raw';
 import tuiSandboxPanelGoRaw from '../../gollama/internal/tui/sandbox_panel.go?raw';
+import tuiLoopRepairGoRaw from '../../gollama/internal/tui/loop_repair.go?raw';
 import tuiFeaturesGoRaw from '../../gollama/internal/tui/features.go?raw';
 
 export const DEFAULT_GO_CONFIG: GoProjectConfig = {
@@ -1234,6 +1235,12 @@ export function generateGoProject(
       language: 'go',
       description: 'Explorador de scripts en sandbox con revisión, mejora, vista diff, respaldo .bak y deshacer.',
       content: tuiSandboxPanelGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
+    },
+    {
+      path: 'internal/tui/loop_repair.go',
+      language: 'go',
+      description: 'Bucle guiado de reparación, instalación de paquetes con confirmación [S/N] y re-verificación en todos los lenguajes del sandbox.',
+      content: tuiLoopRepairGoRaw.replaceAll('github.com/usuario/gollama', config.moduleName),
     },
     {
       path: 'internal/tui/features.go',
