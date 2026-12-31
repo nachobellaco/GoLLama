@@ -136,6 +136,7 @@ const (
 	evReloadPlan
 	evRefreshTruth
 	evSetHistory
+	evSetSearchResults
 	evSetCtxBudget
 	evSetCtxUsed
 	evAddTokens
@@ -156,8 +157,9 @@ type uiEvent struct {
 	confirm     *confirmRequest
 	truthChoice *truthChoiceRequest
 	status      string
-	history   []llama.Message
-	tokens    int
+	history       []llama.Message
+	searchResults []websearch.Result
+	tokens        int
 	modelSlot string
 	health    *portHealth
 	err       error
@@ -288,7 +290,8 @@ type app struct {
 	truthHistoryItems  []truth.HistoryEntry
 	truthInputMode     string
 	health             portHealth
-	evLog            *eventLogger
+	lastSearchResults  []websearch.Result
+	evLog              *eventLogger
 
 	busy               bool
 	busyStatus         string
@@ -562,6 +565,8 @@ func (a *app) handleUIEvent(ev uiEvent) {
 		a.scrollLines = 0
 	case evSetHistory:
 		a.history = ev.history
+	case evSetSearchResults:
+		a.lastSearchResults = append([]websearch.Result(nil), ev.searchResults...)
 	case evSetCtxBudget:
 		if ev.tokens > 0 {
 			slot := ev.modelSlot
@@ -1861,6 +1866,7 @@ func (a *app) startChatTurn(prompt string) {
 	active := a.cfg.ActiveProfile()
 	cfgSnapshot := cloneConfig(a.cfg)
 	historySnap := append([]llama.Message(nil), a.history...)
+	searchSnap := append([]websearch.Result(nil), a.lastSearchResults...)
 
 	go func() {
 		defer cancel()
@@ -1886,6 +1892,7 @@ func (a *app) startChatTurn(prompt string) {
 				a.emit(uiEvent{kind: evDone})
 				return
 			}
+			a.emit(uiEvent{kind: evSetSearchResults, searchResults: results})
 			formatted := websearch.FormatResultsForPrompt(query, results)
 			searchTok := estimateTokens(formatted)
 			var src strings.Builder
@@ -1893,19 +1900,55 @@ func (a *app) startChatTurn(prompt string) {
 			for i, r := range results {
 				fmt.Fprintf(&src, "\n  %d. %s — %s", i+1, r.Title, r.URL)
 			}
+			src.WriteString("\n  Tip: usa /web 1 [pregunta] para abrir y preguntar sobre cualquiera de estos enlaces.")
 			a.logEvent("WEB_SEARCH", fmt.Sprintf("q=%q res=%d tok~%d", query, len(results), searchTok))
 			a.emit(uiEvent{kind: evAddTokens, tokens: searchTok})
 			a.emitLog(msgSystem, src.String())
 			userPrompt = fmt.Sprintf("Pregunta del usuario: %s\n\n%s", query, formatted)
 			forceNoTools = true
 
-		case strings.HasPrefix(prompt, "/web "):
-			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web "))
+		case prompt == "/web" || strings.HasPrefix(prompt, "/web "):
+			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web"))
+			if rest == "" {
+				msg := "Uso: /web <url|#> [pregunta]  (ej: /web 1 ¿qué dice sobre precios?)"
+				if len(searchSnap) > 0 {
+					var b strings.Builder
+					b.WriteString(msg + "\nEnlaces guardados de la última búsqueda:")
+					for i, r := range searchSnap {
+						fmt.Fprintf(&b, "\n  %d. %s — %s", i+1, r.Title, r.URL)
+					}
+					msg = b.String()
+				}
+				a.emitLog(msgWarn, msg)
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
 			parts := strings.SplitN(rest, " ", 2)
-			targetURL := strings.TrimSpace(parts[0])
+			rawTarget := strings.TrimSpace(parts[0])
+			targetURL := rawTarget
 			question := "Resume los datos principales de esta página en español."
 			if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
 				question = strings.TrimSpace(parts[1])
+			}
+			// Permitir elegir enlaces por número posicional de /buscar (ej: /web 2, /web #2, /web 2. pregunta).
+			numCandidate := strings.Trim(rawTarget, "#.")
+			if numCandidate != "" {
+				if idx, numErr := strconv.Atoi(numCandidate); numErr == nil {
+					if len(searchSnap) == 0 {
+						a.emitLog(msgWarn, "No hay enlaces de /buscar guardados aún. Ejecuta primero: /buscar <consulta>")
+						a.emit(uiEvent{kind: evDone})
+						return
+					}
+					if idx < 1 || idx > len(searchSnap) {
+						a.emitLog(msgWarn, fmt.Sprintf("Número fuera de rango (%d). Usa un número entre 1 y %d.", idx, len(searchSnap)))
+						a.emit(uiEvent{kind: evDone})
+						return
+					}
+					picked := searchSnap[idx-1]
+					targetURL = picked.URL
+					a.logEvent("WEB_PICK", fmt.Sprintf("idx=%d url=%s", idx, picked.URL))
+					a.emitLog(msgSystem, fmt.Sprintf("Enlace #%d de /buscar: %s — %s", idx, picked.Title, picked.URL))
+				}
 			}
 			a.emit(uiEvent{kind: evStatus, status: "Consultando URL..."})
 			page, err := websearch.FetchURL(workCtx, targetURL, 4000)
@@ -2132,6 +2175,9 @@ func (a *app) startChatTurn(prompt string) {
 					if err != nil {
 						toolOutput = fmt.Sprintf("Error buscando en la web: %v", err)
 					} else {
+						if len(results) > 0 {
+							a.emit(uiEvent{kind: evSetSearchResults, searchResults: results})
+						}
 						toolOutput = websearch.FormatResultsForPrompt(args.Query, results)
 					}
 					tTok := estimateTokens(toolOutput)
@@ -3242,7 +3288,7 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "WEB Y ARCHIVOS"},
 			{ansiFgWhite, "/buscar <q> -> busca en internet  |  Ej: /buscar euro en dolares"},
-			{ansiFgWhite, "/web <url> [preg] -> lee URL  |  Ej: /web https://go.dev/doc/ novedades"},
+			{ansiFgWhite, "/web <url|#> [preg] -> lee URL o #enlace de /buscar  |  Ej: /web 2 novedades"},
 			{ansiFgWhite, "/archivo <ruta> [orden] -> lee txt  |  Ej: /archivo ./guia.txt resume"},
 			{ansiFgWhite, "/resumir <ruta> -> resumen rápido (/leer /file /resume)  |  Ej: /resumir ./nota.md"},
 			{ansiFgWhite, "lee <url> -> lectura auto en charla  |  Ej: lee https://es.wikipedia.org/wiki/Go"},
