@@ -241,7 +241,7 @@ func buildFallbackPlan(goal string) []Task {
 }
 
 func normalizeTasks(items []Task, goal string) []Task {
-	goalScript := extractGoalScript(goal)
+	singleGoalScript := ExtractSingleGoalScript(goal)
 	out := make([]Task, 0, len(items))
 	for _, t := range items {
 		title := strings.TrimSpace(t.Title)
@@ -261,9 +261,24 @@ func normalizeTasks(items []Task, goal string) []Task {
 		if script == "" {
 			script = extractGoalScript(title)
 		}
-		// Solo heredar el script del objetivo en tareas que realmente hablan de escribir/ejecutar ese archivo.
-		if script == "" && role == "programador" && goalScript != "" && isWriteOrRunTask(title) {
-			script = goalScript
+		// Si el usuario pidió EXACTAMENTE un nombre de script (ej. test.py), no permitir que el modelo lo cambie.
+		if singleGoalScript != "" {
+			if script != "" && script != singleGoalScript {
+				title = replaceScriptMentions(title, script, singleGoalScript)
+				script = singleGoalScript
+			}
+			// También corregir menciones a otro script inventado en el título aunque la columna Script viniera vacía.
+			for _, mentioned := range extractAllGoalScripts(title) {
+				if mentioned != singleGoalScript {
+					title = replaceScriptMentions(title, mentioned, singleGoalScript)
+					if script == "" && role == "programador" {
+						script = singleGoalScript
+					}
+				}
+			}
+			if script == "" && role == "programador" && isWriteOrRunTask(title) {
+				script = singleGoalScript
+			}
 		}
 		status := strings.ToLower(strings.TrimSpace(t.Status))
 		if status != "en_curso" && status != "ok" && status != "error" {
@@ -363,6 +378,10 @@ func cleanScriptField(raw string) string {
 		return ""
 	}
 	s = strings.Trim(s, "`\"'")
+	switch strings.ToLower(s) {
+	case "nombre.ext", "archivo.ext", "script.ext", "archivo.py", "ejemplo.py", "mi_script.py", "example.py":
+		return ""
+	}
 	if !reValidScript.MatchString(s) {
 		return ""
 	}
@@ -375,6 +394,40 @@ func extractGoalScript(text string) string {
 		return ""
 	}
 	return cleanScriptField(m[1])
+}
+
+func extractAllGoalScripts(text string) []string {
+	matches := reScriptInGoal.FindAllStringSubmatch(text, -1)
+	seen := make(map[string]bool)
+	var out []string
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		sc := cleanScriptField(m[1])
+		if sc == "" || seen[sc] {
+			continue
+		}
+		seen[sc] = true
+		out = append(out, sc)
+	}
+	return out
+}
+
+// ExtractSingleGoalScript devuelve el nombre de script exacto SOLO cuando el objetivo nombra un único archivo.
+func ExtractSingleGoalScript(text string) string {
+	all := extractAllGoalScripts(text)
+	if len(all) == 1 {
+		return all[0]
+	}
+	return ""
+}
+
+func replaceScriptMentions(title, wrong, target string) string {
+	if wrong == "" || target == "" || wrong == target {
+		return title
+	}
+	return strings.ReplaceAll(title, wrong, target)
 }
 
 func inferRole(text string) string {

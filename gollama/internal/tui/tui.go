@@ -2193,13 +2193,17 @@ func (a *app) startPlanCreation(goal string) {
 			extraPlanRule = "\nEste es un PLAN DE REVISIÓN EXHAUSTIVO: incluye un paso de ejecución/auditoría que cuente cuántos casos pasaron y cuántos fallaron, liste cada caso fallido exacto, y un paso final de verificación limpia."
 		}
 
+		if lockedScript := planner.ExtractSingleGoalScript(cleanGoal); lockedScript != "" {
+			extraPlanRule += fmt.Sprintf("\nARCHIVO OBLIGATORIO: el usuario pidió EXACTAMENTE '%s'. Usa '%s' en la tercera columna y en los títulos; NO lo renombres ni inventes otro archivo.", lockedScript, lockedScript)
+		}
+
 		sysPrompt := active.SystemText + memBlock +
 			"\n\nDivide el objetivo del usuario en 2 a 4 tareas reales y concretas (NO uses frases genéricas ni copies ejemplos)." +
 			extraPlanRule +
 			"\nResponde solo con una línea por tarea usando el separador | (sin saludos ni explicaciones):" +
 			"\nTAREA 1 | programador | nombre.ext | redactar el código concreto" +
 			"\nReglas: en la segunda columna escribe exactamente 'programador' (código/scripts) o 'agente' (análisis/revisión)." +
-			" En la tercera columna escribe el nombre real del archivo si aplica (o '-' si no aplica). En la cuarta columna escribe la acción específica."
+			" En la tercera columna escribe el nombre real exacto del archivo si aplica (o '-' si no aplica). En la cuarta columna escribe la acción específica."
 
 		planMsgs := []llama.Message{
 			{Role: "system", Content: sysPrompt},
