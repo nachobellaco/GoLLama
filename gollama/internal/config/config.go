@@ -60,6 +60,10 @@ type Config struct {
 	PythonPipIndexURL     string             `json:"python_pip_index_url"`
 	PythonPipTrustedHosts []string           `json:"python_pip_trusted_hosts"`
 	PythonPipAllowHTTP    bool               `json:"python_pip_allow_http"`
+	GoProxy               string             `json:"go_proxy"`
+	GoPrivate             []string           `json:"go_private"`
+	GoInsecure            []string           `json:"go_insecure"`
+	GoAllowHTTP           bool               `json:"go_allow_http"`
 	AgentMaxLoops         int                `json:"agent_max_loops"`
 	AgentSleepSec         int                `json:"agent_sleep_sec"`
 	Profile               string             `json:"profile"`
@@ -356,6 +360,10 @@ func buildFromEnv(envFile string, loaded bool) Config {
 		PythonPipIndexURL:     strings.TrimSpace(os.Getenv("PYTHON_PIP_INDEX_URL")),
 		PythonPipTrustedHosts: envRawCSV("PYTHON_PIP_TRUSTED_HOSTS"),
 		PythonPipAllowHTTP:    envBool("PYTHON_PIP_ALLOW_HTTP", false),
+		GoProxy:               strings.TrimSpace(os.Getenv("GO_PROXY")),
+		GoPrivate:             envRawCSV("GO_PRIVATE"),
+		GoInsecure:            envRawCSV("GO_INSECURE"),
+		GoAllowHTTP:           envBool("GO_ALLOW_HTTP", false),
 		AgentMaxLoops:         agentMaxLoops,
 		AgentSleepSec:         agentSleepSec,
 		Profile:               activeProfile,

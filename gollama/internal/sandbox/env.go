@@ -15,12 +15,13 @@ import (
 )
 
 var (
-	rePyPkgName    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-\[\]=<>!~]*$`)
-	reTrustedHost  = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
-	reGoModPath    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-/@]*$`)
-	rePyMissingMod = regexp.MustCompile(`ModuleNotFoundError:\s*No module named\s*['"]([A-Za-z0-9_.-]+)['"]`)
-	reGoMissingPkg = regexp.MustCompile(`no required module provides package\s+([A-Za-z0-9._\-/]+)`)
-	reGoFindErr    = regexp.MustCompile(`cannot find package\s+"([^"]+)"`)
+	rePyPkgName     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-\[\]=<>!~]*$`)
+	reTrustedHost   = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
+	reGoHostPattern = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]/*_]+$`)
+	reGoModPath     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-/@]*$`)
+	rePyMissingMod  = regexp.MustCompile(`ModuleNotFoundError:\s*No module named\s*['"]([A-Za-z0-9_.-]+)['"]`)
+	reGoMissingPkg  = regexp.MustCompile(`no required module provides package\s+([A-Za-z0-9._\-/]+)`)
+	reGoFindErr     = regexp.MustCompile(`cannot find package\s+"([^"]+)"`)
 )
 
 // PipOptions configura el repositorio Python opcional leído desde .env.
@@ -28,6 +29,14 @@ type PipOptions struct {
 	IndexURL     string
 	TrustedHosts []string
 	AllowHTTP    bool
+}
+
+// GoEnvOptions configura el proxy/repositorio Go opcional leído desde .env.
+type GoEnvOptions struct {
+	Proxy     string
+	Private   []string
+	Insecure  []string
+	AllowHTTP bool
 }
 
 // EnvResult contiene la salida de un comando de entorno (venv/pip o go).
@@ -247,6 +256,173 @@ func buildPipInstallArgs(pkg string, opts PipOptions) ([]string, error) {
 	return args, nil
 }
 
+// DescribeGoOptions resume en una línea la configuración Go de descarga activa de .env.
+func DescribeGoOptions(opts GoEnvOptions) string {
+	var parts []string
+	if strings.TrimSpace(opts.Proxy) != "" {
+		parts = append(parts, "proxy="+strings.TrimSpace(opts.Proxy))
+	}
+	if opts.AllowHTTP {
+		parts = append(parts, "HTTP=ON (sin TLS)")
+	} else {
+		parts = append(parts, "HTTP=OFF")
+	}
+	if len(opts.Private) > 0 {
+		parts = append(parts, "private="+strings.Join(opts.Private, ","))
+	}
+	if len(opts.Insecure) > 0 {
+		parts = append(parts, "insecure="+strings.Join(opts.Insecure, ","))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// GoOptionsUsesHTTP indica si la configuración de Go requiere tráfico HTTP sin TLS.
+func GoOptionsUsesHTTP(opts GoEnvOptions) bool {
+	if len(opts.Insecure) > 0 {
+		return true
+	}
+	for _, tok := range splitGoProxyTokens(opts.Proxy) {
+		if strings.HasPrefix(strings.ToLower(tok), "http://") {
+			return true
+		}
+	}
+	return false
+}
+
+func splitGoProxyTokens(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '|'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func buildGoEnvVars(opts GoEnvOptions) ([]string, error) {
+	var overrides []string
+	insecure := make([]string, 0, len(opts.Insecure)+2)
+	seenInsecure := make(map[string]bool)
+
+	addInsecure := func(raw string) error {
+		h := strings.TrimSpace(raw)
+		if h == "" {
+			return nil
+		}
+		if strings.Contains(h, "://") {
+			if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+				h = u.Hostname()
+			}
+		}
+		if strings.HasPrefix(h, "-") || strings.ContainsAny(h, " \t\r\n") || !reGoHostPattern.MatchString(h) {
+			return fmt.Errorf("GO_INSECURE inválido en .env: %q", raw)
+		}
+		key := strings.ToLower(h)
+		if !seenInsecure[key] {
+			seenInsecure[key] = true
+			insecure = append(insecure, h)
+		}
+		return nil
+	}
+
+	if proxy := strings.TrimSpace(opts.Proxy); proxy != "" {
+		if strings.ContainsAny(proxy, " \t\r\n") {
+			return nil, fmt.Errorf("GO_PROXY inválido (sin espacios): %q", proxy)
+		}
+		tokens := splitGoProxyTokens(proxy)
+		if len(tokens) == 0 {
+			return nil, fmt.Errorf("GO_PROXY inválido: %q", proxy)
+		}
+		for _, tok := range tokens {
+			low := strings.ToLower(tok)
+			if low == "direct" || low == "off" {
+				continue
+			}
+			u, err := url.Parse(tok)
+			if err != nil || u.Hostname() == "" {
+				return nil, fmt.Errorf("GO_PROXY contiene una entrada inválida: %q (ejemplo: http://127.0.0.1:8086,direct)", tok)
+			}
+			switch strings.ToLower(u.Scheme) {
+			case "https":
+			case "http":
+				if !opts.AllowHTTP {
+					return nil, errors.New("GO_PROXY usa http:// sin TLS; pon GO_ALLOW_HTTP=true en .env y ejecuta /recargar")
+				}
+				if err := addInsecure(u.Hostname()); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("esquema no permitido en GO_PROXY: %q (usa https://, http://, direct u off)", u.Scheme)
+			}
+		}
+		overrides = append(overrides, "GOPROXY="+proxy)
+	}
+
+	if len(opts.Private) > 0 {
+		priv := make([]string, 0, len(opts.Private))
+		seenPriv := make(map[string]bool)
+		for _, raw := range opts.Private {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				continue
+			}
+			if strings.HasPrefix(p, "-") || strings.ContainsAny(p, " \t\r\n") || !reGoHostPattern.MatchString(p) {
+				return nil, fmt.Errorf("GO_PRIVATE inválido en .env: %q (ejemplo: 192.168.1.50/*,git.local/*)", raw)
+			}
+			key := strings.ToLower(p)
+			if !seenPriv[key] {
+				seenPriv[key] = true
+				priv = append(priv, p)
+			}
+		}
+		if len(priv) > 0 {
+			overrides = append(overrides, "GOPRIVATE="+strings.Join(priv, ","))
+		}
+	}
+
+	if len(opts.Insecure) > 0 {
+		if !opts.AllowHTTP {
+			return nil, errors.New("GO_INSECURE usa conexiones sin TLS; pon GO_ALLOW_HTTP=true en .env y ejecuta /recargar")
+		}
+		for _, h := range opts.Insecure {
+			if err := addInsecure(h); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(insecure) > 0 {
+		overrides = append(overrides, "GOINSECURE="+strings.Join(insecure, ","))
+	}
+	return overrides, nil
+}
+
+func mergeEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return nil
+	}
+	skip := make(map[string]bool, len(overrides))
+	for _, kv := range overrides {
+		if eq := strings.IndexByte(kv, '='); eq > 0 {
+			skip[strings.ToUpper(kv[:eq])] = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		if eq := strings.IndexByte(kv, '='); eq > 0 && skip[strings.ToUpper(kv[:eq])] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, overrides...)
+}
+
 // ValidateGoModule verifica que la ruta de módulo/paquete Go sea segura (sin flags ni shell).
 func ValidateGoModule(raw string) (string, error) {
 	mod := strings.TrimSpace(raw)
@@ -271,6 +447,10 @@ func DetectMissingDependency(output string) (lang, pkg string) {
 }
 
 func runEnvCmd(ctx context.Context, dir string, timeout time.Duration, bin string, args ...string) EnvResult {
+	return runEnvCmdWithEnv(ctx, dir, timeout, nil, bin, args...)
+}
+
+func runEnvCmdWithEnv(ctx context.Context, dir string, timeout time.Duration, extraEnv []string, bin string, args ...string) EnvResult {
 	start := time.Now()
 	if timeout <= 0 {
 		timeout = 90 * time.Second
@@ -280,6 +460,9 @@ func runEnvCmd(ctx context.Context, dir string, timeout time.Duration, bin strin
 
 	cmd := exec.CommandContext(rCtx, bin, args...)
 	cmd.Dir = dir
+	if len(extraEnv) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), extraEnv)
+	}
 	buf := &limitedBuffer{limit: maxCapturedBytes}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -409,6 +592,11 @@ func GoModInit(ctx context.Context, safeRoot, rawMod string) EnvResult {
 
 // GoGet descarga e instala una librería Go validada dentro de sandbox/go.mod.
 func GoGet(ctx context.Context, safeRoot, rawPkg string) EnvResult {
+	return GoGetWithOptions(ctx, safeRoot, rawPkg, GoEnvOptions{})
+}
+
+// GoGetWithOptions descarga e instala un módulo Go respetando GOPROXY/GOPRIVATE/GOINSECURE de .env.
+func GoGetWithOptions(ctx context.Context, safeRoot, rawPkg string, opts GoEnvOptions) EnvResult {
 	root, err := ResolveSafeRoot(safeRoot)
 	if err != nil {
 		return EnvResult{ExitCode: -1, Err: err}
@@ -421,14 +609,23 @@ func GoGet(ctx context.Context, safeRoot, rawPkg string) EnvResult {
 	if err != nil {
 		return EnvResult{ExitCode: -1, Err: err}
 	}
+	extraEnv, err := buildGoEnvVars(opts)
+	if err != nil {
+		return EnvResult{ExitCode: -1, Err: err}
+	}
 	if !GoStatus(root).HasGoMod {
 		return EnvResult{ExitCode: -1, Err: errors.New("no existe go.mod en el sandbox; ejecuta 'go mod init' primero")}
 	}
-	return runEnvCmd(ctx, root, 120*time.Second, goBin, "get", pkg)
+	return runEnvCmdWithEnv(ctx, root, 120*time.Second, extraEnv, goBin, "get", pkg)
 }
 
 // GoSandboxCmd ejecuta un subcomando seguro de Go (tidy, vet, test, build) dentro del sandbox.
 func GoSandboxCmd(ctx context.Context, safeRoot, sub string) EnvResult {
+	return GoSandboxCmdWithOptions(ctx, safeRoot, sub, GoEnvOptions{})
+}
+
+// GoSandboxCmdWithOptions ejecuta tidy/vet/test/build aplicando las variables de repo Go de .env.
+func GoSandboxCmdWithOptions(ctx context.Context, safeRoot, sub string, opts GoEnvOptions) EnvResult {
 	root, err := ResolveSafeRoot(safeRoot)
 	if err != nil {
 		return EnvResult{ExitCode: -1, Err: err}
@@ -437,15 +634,19 @@ func GoSandboxCmd(ctx context.Context, safeRoot, sub string) EnvResult {
 	if goBin == "" {
 		return EnvResult{ExitCode: -1, Err: errors.New("no se encontró el binario go en el sistema")}
 	}
+	extraEnv, err := buildGoEnvVars(opts)
+	if err != nil {
+		return EnvResult{ExitCode: -1, Err: err}
+	}
 	switch sub {
 	case "tidy":
-		return runEnvCmd(ctx, root, 90*time.Second, goBin, "mod", "tidy")
+		return runEnvCmdWithEnv(ctx, root, 90*time.Second, extraEnv, goBin, "mod", "tidy")
 	case "vet":
-		return runEnvCmd(ctx, root, 60*time.Second, goBin, "vet", "./...")
+		return runEnvCmdWithEnv(ctx, root, 60*time.Second, extraEnv, goBin, "vet", "./...")
 	case "test":
-		return runEnvCmd(ctx, root, 90*time.Second, goBin, "test", "./...")
+		return runEnvCmdWithEnv(ctx, root, 90*time.Second, extraEnv, goBin, "test", "./...")
 	case "build":
-		return runEnvCmd(ctx, root, 90*time.Second, goBin, "build", "./...")
+		return runEnvCmdWithEnv(ctx, root, 90*time.Second, extraEnv, goBin, "build", "./...")
 	default:
 		return EnvResult{ExitCode: -1, Err: fmt.Errorf("subcomando Go no permitido: %q", sub)}
 	}

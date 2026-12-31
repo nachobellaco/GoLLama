@@ -134,7 +134,9 @@ func (a *app) renderSandboxPanel(out *strings.Builder, width, height, startRow i
 			goState = "binario 'go' no encontrado"
 		}
 		writeLine(ansiFgMuted, "")
+		goSummary := sandbox.DescribeGoOptions(a.goOptions())
 		writeLine(ansiBold+ansiFgYellow, fmt.Sprintf("GO (%s) — escribe el paquete abajo para 'go get'", goState))
+		writeLine(ansiFgMuted, "go .env: "+goSummary)
 		drawBtnRow([]sbBtn{
 			{" [go mod init] ", ansiBgBtnYes, "env_go_init"},
 			{" [go get texto] ", ansiBgBtnAct, "env_go_get_input"},
@@ -292,6 +294,22 @@ func (a *app) pipOptions() sandbox.PipOptions {
 	}
 }
 
+func (a *app) goOptions() sandbox.GoEnvOptions {
+	var priv, insec []string
+	if len(a.cfg.GoPrivate) > 0 {
+		priv = append([]string(nil), a.cfg.GoPrivate...)
+	}
+	if len(a.cfg.GoInsecure) > 0 {
+		insec = append([]string(nil), a.cfg.GoInsecure...)
+	}
+	return sandbox.GoEnvOptions{
+		Proxy:     a.cfg.GoProxy,
+		Private:   priv,
+		Insecure:  insec,
+		AllowHTTP: a.cfg.GoAllowHTTP,
+	}
+}
+
 // startSandboxEnvAction ejecuta acciones sobre Python (.venv/pip) o Go (go.mod/get/tidy/vet/test/build)
 // pidiendo confirmación explícita antes de cualquier comando que modifique el entorno.
 func (a *app) startSandboxEnvAction(lang, op, arg string) {
@@ -308,15 +326,16 @@ func (a *app) startSandboxEnvAction(lang, op, arg string) {
 	a.taskCancel = cancel
 	sbDir := a.cfg.SandboxDir
 	pipOpts := a.pipOptions()
+	goOpts := a.goOptions()
 
 	go func() {
 		defer cancel()
-		a.runSandboxEnvActionSync(workCtx, sbDir, pipOpts, lang, op, arg)
+		a.runSandboxEnvActionSync(workCtx, sbDir, pipOpts, goOpts, lang, op, arg)
 		a.emit(uiEvent{kind: evDone})
 	}()
 }
 
-func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pipOpts sandbox.PipOptions, lang, op, arg string) {
+func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pipOpts sandbox.PipOptions, goOpts sandbox.GoEnvOptions, lang, op, arg string) {
 	confirmCmd := func(title, cmdDesc string) bool {
 		return a.askConfirm(workCtx, title, cmdDesc, "S: Ejecutar", "N: Cancelar")
 	}
@@ -408,8 +427,15 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 				a.emitLog(msgError, err.Error())
 				return
 			}
+			extra := ""
+			if strings.TrimSpace(goOpts.Proxy) != "" {
+				extra += " GOPROXY=" + strings.TrimSpace(goOpts.Proxy)
+			}
+			if sandbox.GoOptionsUsesHTTP(goOpts) {
+				extra += " [AVISO: HTTP sin TLS]"
+			}
 			if !sandbox.GoStatus(sbDir).HasGoMod {
-				if !confirmCmd("Inicializar go.mod + go get", fmt.Sprintf("1) go mod init sandbox   2) go get %s (en %s)", pkg, sbDir)) {
+				if !confirmCmd("Inicializar go.mod + go get", fmt.Sprintf("1) go mod init sandbox   2) go get %s%s (en %s)", pkg, extra, sbDir)) {
 					a.emitLog(msgSystem, "go get cancelado.")
 					return
 				}
@@ -418,20 +444,27 @@ func (a *app) runSandboxEnvActionSync(workCtx context.Context, sbDir string, pip
 				if initRes.ExitCode != 0 || initRes.Err != nil {
 					return
 				}
-			} else if !confirmCmd("Instalar librería Go", fmt.Sprintf("go get %s (en %s)", pkg, sbDir)) {
+			} else if !confirmCmd("Instalar librería Go", fmt.Sprintf("go get %s%s (en %s)", pkg, extra, sbDir)) {
 				a.emitLog(msgSystem, "go get cancelado.")
 				return
 			}
 			a.emit(uiEvent{kind: evStatus, status: "go get " + pkg + "..."})
-			reportRes("go_get", sandbox.GoGet(workCtx, sbDir, pkg))
+			reportRes("go_get", sandbox.GoGetWithOptions(workCtx, sbDir, pkg, goOpts))
 		case "tidy", "build":
-			if !confirmCmd("Ejecutar go "+op, fmt.Sprintf("go %s (en %s)", op, sbDir)) {
+			extra := ""
+			if op == "tidy" && strings.TrimSpace(goOpts.Proxy) != "" {
+				extra += " GOPROXY=" + strings.TrimSpace(goOpts.Proxy)
+			}
+			if op == "tidy" && sandbox.GoOptionsUsesHTTP(goOpts) {
+				extra += " [AVISO: HTTP sin TLS]"
+			}
+			if !confirmCmd("Ejecutar go "+op, fmt.Sprintf("go %s%s (en %s)", op, extra, sbDir)) {
 				a.emitLog(msgSystem, "Cancelado.")
 				return
 			}
-			reportRes("go_"+op, sandbox.GoSandboxCmd(workCtx, sbDir, op))
+			reportRes("go_"+op, sandbox.GoSandboxCmdWithOptions(workCtx, sbDir, op, goOpts))
 		case "vet", "test":
-			reportRes("go_"+op, sandbox.GoSandboxCmd(workCtx, sbDir, op))
+			reportRes("go_"+op, sandbox.GoSandboxCmdWithOptions(workCtx, sbDir, op, goOpts))
 		}
 	}
 }
@@ -469,6 +502,7 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 	cleanInstr := strings.TrimSpace(instruction)
 
 	pipOpts := a.pipOptions()
+	goOpts := a.goOptions()
 
 	go func() {
 		defer cancel()
@@ -576,7 +610,7 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 				if lib[0] == "go" {
 					op = "get"
 				}
-				a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, pipOpts, lib[0], op, lib[1])
+				a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, pipOpts, goOpts, lib[0], op, lib[1])
 			}
 
 			improved := extractFirstCodeBlock(res.Text)
@@ -619,7 +653,7 @@ func (a *app) startSandboxReviewOrImprove(relPath string, improve bool, instruct
 								if missLang == "go" {
 									op = "get"
 								}
-								a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, pipOpts, missLang, op, missPkg)
+								a.runSandboxEnvActionSync(workCtx, cfgSnapshot.SandboxDir, pipOpts, goOpts, missLang, op, missPkg)
 							}
 						}
 					}
