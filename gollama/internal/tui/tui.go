@@ -2322,6 +2322,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 		executed := 0
 		executedScripts := make(map[string]bool)
 		lastScriptSummary := ""
+		lastScriptName := ""
 
 		for i := range plan.Tasks {
 			if executed >= maxLoops {
@@ -2381,26 +2382,41 @@ func (a *app) startExecutionLoop(rawArgs string) {
 							errSummary = runRes.Err.Error()
 						}
 						auditRep := sandbox.AnalyzeOutput(task.Script, runRes.ExitCode, runRes.Output, errSummary)
+						lastScriptName = task.Script
+						outPreview := truncateOneBlock(strings.TrimSpace(runRes.Output), 1200)
+						if outPreview == "" {
+							outPreview = "(sin salida)"
+						}
 						if !auditRep.HasFailures() {
 							lastScriptSummary = fmt.Sprintf("%s\nSalida:\n%s", sandbox.FormatAuditReport(auditRep), runRes.Output)
-							a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=0 ok=%d dur=%s", task.Script, auditRep.PassedCount, runRes.Duration.Round(time.Millisecond)))
-							a.emitLog(msgOK, fmt.Sprintf("Script OK (%s) · %s", runRes.Duration.Round(time.Millisecond), auditRep.SummaryLine))
-							task.Status = "ok"
-							task.Result = auditRep.SummaryLine
-							_ = a.planStore.Save(plan)
-							a.emit(uiEvent{kind: evReloadPlan})
-							if a.truth != nil && a.askConfirm(workCtx, "Guardar éxito en Memoria de Verdad", fmt.Sprintf("%s · %s", task.Script, auditRep.SummaryLine), "S: Guardar", "N: Omitir") {
-								lang := firstNonEmpty(sandbox.ScriptLang(task.Script), "general")
-								a.saveTruthWithCheck(workCtx, truth.Entry{
-									RoleAccess: "todos",
-									Lang:       lang,
-									Kind:       truth.KindSuccess,
-									Title:      "Ejecución verificada: " + task.Script,
-									Script:     task.Script,
-									Result:     auditRep.SummaryLine + "\n" + truncateOneBlock(runRes.Output, 600),
-									Tags:       []string{"sandbox", "verificado", lang},
-									Reviewed:   true,
-								}, true, true)
+							if auditRep.IsProven() {
+								a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=0 ok=%d dur=%s", task.Script, auditRep.PassedCount, runRes.Duration.Round(time.Millisecond)))
+								a.emitLog(msgOK, fmt.Sprintf("Script VERIFICADO (%s) · %s\nSalida real:\n%s", runRes.Duration.Round(time.Millisecond), auditRep.SummaryLine, outPreview))
+								task.Status = "ok"
+								task.Result = auditRep.SummaryLine
+								_ = a.planStore.Save(plan)
+								a.emit(uiEvent{kind: evReloadPlan})
+								if a.truth != nil && a.askConfirm(workCtx, "Guardar éxito probado en Memoria de Verdad", fmt.Sprintf("%s · %s", task.Script, auditRep.SummaryLine), "S: Guardar", "N: Omitir") {
+									lang := firstNonEmpty(sandbox.ScriptLang(task.Script), "general")
+									a.saveTruthWithCheck(workCtx, truth.Entry{
+										RoleAccess: "todos",
+										Lang:       lang,
+										Kind:       truth.KindSuccess,
+										Title:      "Ejecución verificada: " + task.Script,
+										Script:     task.Script,
+										Result:     auditRep.SummaryLine + "\n" + truncateOneBlock(runRes.Output, 600),
+										Tags:       []string{"sandbox", "verificado", lang},
+										Reviewed:   true,
+									}, true, true)
+								}
+							} else {
+								a.logEvent("SANDBOX_UNVERIFIED", fmt.Sprintf("script=%s exit=0 ok=0 warn=%d dur=%s", task.Script, len(auditRep.WarningLines), runRes.Duration.Round(time.Millisecond)))
+								a.emitLog(msgWarn, fmt.Sprintf("Ejecución SIN PRUEBAS (%s) · %s\nSalida real:\n%s", runRes.Duration.Round(time.Millisecond), auditRep.SummaryLine, outPreview))
+								a.emitLog(msgWarn, "No se ofrece guardar como [PROBADO] porque no se detectaron asserts ni tests automáticos (ok=0). Revisa la salida real.")
+								task.Status = "error"
+								task.Result = "SIN PRUEBAS: " + auditRep.SummaryLine
+								_ = a.planStore.Save(plan)
+								a.emit(uiEvent{kind: evReloadPlan})
 							}
 							if sleepDur > 0 && executed < maxLoops && hasMorePending(plan.Tasks[i+1:]) {
 								a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Enfriando %s...", sleepDur)})
@@ -2415,7 +2431,7 @@ func (a *app) startExecutionLoop(rawArgs string) {
 						a.logEvent("SANDBOX_RUN", fmt.Sprintf("script=%s exit=%d ok=%d fail=%d hidden=%v err=%s",
 							task.Script, runRes.ExitCode, auditRep.PassedCount, auditRep.FailedCount, auditRep.HasHiddenFailures,
 							truncateOneLine(firstNonEmpty(auditRep.SummaryLine, firstNonEmpty(errSummary, runRes.Output)), 100)))
-						a.emitLog(msgError, sandbox.FormatAuditReport(auditRep))
+						a.emitLog(msgError, sandbox.FormatAuditReport(auditRep)+"\nSalida real:\n"+outPreview)
 
 						_, lastScriptSummary = a.repairAndVerifyLoop(
 							workCtx, &cfgSnapshot, pipOpts, goOpts, safeRoot,
@@ -2436,8 +2452,30 @@ func (a *app) startExecutionLoop(rawArgs string) {
 			}
 
 			taskPrompt := fmt.Sprintf("Objetivo general: %s\nTarea #%d: %s", plan.Goal, task.ID, task.Title)
-			if lastScriptSummary != "" && role == "agente" {
+			isReviewTask := role == "agente" && lastScriptSummary != ""
+			if isReviewTask {
+				if lastScriptName != "" && cfgSnapshot.SandboxEnabled {
+					if safeRoot, rootErr := sandbox.ResolveSafeRoot(cfgSnapshot.SandboxDir); rootErr == nil {
+						if _, codeText, rErr := sandbox.ReadSafeScript(safeRoot, lastScriptName, cfgSnapshot.SandboxAllowedExt); rErr == nil && strings.TrimSpace(codeText) != "" {
+							taskPrompt += fmt.Sprintf("\n\nCódigo real actual de %s:\n```\n%s\n```", lastScriptName, truncateOneBlock(strings.TrimSpace(codeText), 2500))
+						}
+					}
+				}
 				taskPrompt += "\n\nResultado real del sandbox:\n" + lastScriptSummary
+				taskPrompt += "\n\nInstrucciones OBLIGATORIAS de revisión:\n" +
+					"- Empieza EXACTAMENTE con 'VEREDICTO: OK' (solo si cada caso en la salida real coincide exactamente con el objetivo) o 'VEREDICTO: FALLO' (si algún caso está mal, falta o no hubo asserts reales).\n" +
+					"- Compara línea por línea la salida real con cada caso pedido en el objetivo.\n" +
+					"- NO inventes código nuevo ni supongas resultados que no aparezcan en la salida real."
+			} else if isWriteTask && role == "programador" {
+				goalLow := strings.ToLower(plan.Goal)
+				if strings.Contains(goalLow, "valid") || strings.Contains(goalLow, "caso") || strings.Contains(goalLow, "test") ||
+					strings.Contains(goalLow, "prueba") || strings.Contains(goalLow, "verific") || strings.Contains(goalLow, "comprob") ||
+					strings.Contains(goalLow, "assert") {
+					taskPrompt += "\n\nRequisito de verificación automática:\n" +
+						"- Incluye comprobaciones reales con el resultado esperado de cada caso (assert / unittest / testing / node:assert).\n" +
+						"- Imprime '[OK] <caso>' por cada caso correcto y '[FAIL] <caso>' si alguno no coincide, terminando con exit != 0 si hay algún fallo.\n" +
+						"- Revisa cuidadosamente las condiciones booleanas (no encadenes 'elif not isinstance(...)' mutuamente excluyentes)."
+				}
 			}
 			if task.Script != "" {
 				taskPrompt += fmt.Sprintf("\nArchivo sugerido en sandbox: %s (si entregas código, inclúyelo en un único bloque ``` ... ```).", task.Script)
@@ -2479,8 +2517,16 @@ func (a *app) startExecutionLoop(rawArgs string) {
 				}
 				a.emit(uiEvent{kind: evAddTokens, modelSlot: roleSlot, tokens: tt})
 				a.emit(uiEvent{kind: evEndStream, text: fmt.Sprintf("[tarea #%d · %s · ent: %s%d · sal: %s%d · total: %s%d tok]", task.ID, role, tTilde, tp, tTilde, tg, tTilde, tt)})
-				task.Status = "ok"
-				task.Result = truncateOneLine(res.Text, 160)
+				upperRes := strings.ToUpper(res.Text)
+				if isReviewTask && strings.Contains(upperRes, "VEREDICTO: FALLO") {
+					task.Status = "error"
+					task.Result = "Revisión marcó FALLO: " + truncateOneLine(res.Text, 140)
+					a.logEvent("REVIEW_FAIL", fmt.Sprintf("tarea=%d script=%s", task.ID, lastScriptName))
+					a.emitLog(msgError, fmt.Sprintf("El revisor detectó FALLO lógico en %s — no se considera verificado.", firstNonEmpty(lastScriptName, "el script")))
+				} else {
+					task.Status = "ok"
+					task.Result = truncateOneLine(res.Text, 160)
+				}
 
 				if task.Script != "" && cfgSnapshot.SandboxEnabled {
 					if codeBlock := extractFirstCodeBlock(res.Text); codeBlock != "" {
@@ -2514,8 +2560,19 @@ func (a *app) startExecutionLoop(rawArgs string) {
 			}
 		}
 
-		a.logEvent("LOOP_DONE", fmt.Sprintf("ejecutadas=%d", executed))
-		a.emitLog(msgOK, "Bucle de ejecución finalizado. Pulsa [F5 Plan] para revisar el estado.")
+		hasErrors := false
+		for _, t := range plan.Tasks {
+			if t.Status == "error" {
+				hasErrors = true
+				break
+			}
+		}
+		a.logEvent("LOOP_DONE", fmt.Sprintf("ejecutadas=%d errores=%v", executed, hasErrors))
+		if hasErrors {
+			a.emitLog(msgWarn, "Bucle finalizado CON FALLOS o tareas sin pruebas. Revisa [F5 Plan] antes de dar por bueno el resultado.")
+		} else {
+			a.emitLog(msgOK, "Bucle de ejecución finalizado. Pulsa [F5 Plan] para revisar el estado.")
+		}
 		a.emit(uiEvent{kind: evDone})
 	}()
 }

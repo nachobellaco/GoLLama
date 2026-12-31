@@ -17,7 +17,10 @@ type AuditReport struct {
 	TotalDetected     int
 	FailedCases       []string
 	ErrorLines        []string
+	WarningLines      []string
 	HasHiddenFailures bool
+	AllNegativeOutput bool
+	Unverified        bool
 	SummaryLine       string
 }
 
@@ -50,6 +53,14 @@ var (
 	reMarkFail  = regexp.MustCompile(`(?m)^[✖✗✕]\s+(.+)$`)
 	reMarkPass  = regexp.MustCompile(`(?m)^[✔✓]\s+(.+)$`)
 
+	// Marcadores explícitos por caso ([OK] / [PASS] / [FAIL] / [FALLO])
+	reLabelPass = regexp.MustCompile(`(?m)^(?:\[OK\]|\[PASS\]|PASS:)\s+.+$`)
+	reLabelFail = regexp.MustCompile(`(?m)^(?:\[FAIL\]|\[FALLO\]|FAIL:|FALLO:)\s+(.+)$`)
+
+	// Indicadores booleanos de validación en salida ("Valido: False", "Valid: False", etc.)
+	reNegFlag = regexp.MustCompile(`(?i)\b(?:v[aá]lido|valid|correcto|correct|aprobado|passed|ok|result(?:ado)?|[eé]xito)\s*[:=]\s*false\b`)
+	rePosFlag = regexp.MustCompile(`(?i)\b(?:v[aá]lido|valid|correcto|correct|aprobado|passed|ok|result(?:ado)?|[eé]xito)\s*[:=]\s*true\b`)
+
 	// Fallos genéricos (incluso si el script terminó con exit=0)
 	reGenericFailLine = regexp.MustCompile(`(?i)\b(traceback \(most recent call last\)|assertionerror|modulenotfounderror|importerror|syntaxerror|typeerror|referenceerror|panic:|fatal error:|fall[oó]\b|failed\b|error:\s+\S+)`)
 	reExplicitFalseOK = regexp.MustCompile(`(?i)\b(0\s+failed|0\s+fallos|sin\s+errores|no\s+errors|errors=0|failures=0)\b`)
@@ -58,6 +69,11 @@ var (
 // HasFailures indica si el script falló por código de salida != 0 o por fallos ocultos en la salida.
 func (r AuditReport) HasFailures() bool {
 	return r.ExitCode != 0 || r.FailedCount > 0 || len(r.FailedCases) > 0 || r.HasHiddenFailures
+}
+
+// IsProven indica que terminó con exit=0, sin fallos y CON al menos una prueba/assert real aprobada (ok > 0).
+func (r AuditReport) IsProven() bool {
+	return r.ExitCode == 0 && !r.HasFailures() && !r.Unverified && r.PassedCount > 0
 }
 
 // AnalyzeOutput inspecciona exhaustivamente la salida de un script/prueba para contar casos
@@ -172,6 +188,13 @@ func AnalyzeOutput(script string, exitCode int, output, errText string) AuditRep
 	for _, m := range reMarkFail.FindAllStringSubmatch(combined, -1) {
 		addFailedCase(m[1])
 	}
+	labelPass := len(reLabelPass.FindAllStringSubmatch(combined, -1))
+	if labelPass > rep.PassedCount {
+		rep.PassedCount = labelPass
+	}
+	for _, m := range reLabelFail.FindAllStringSubmatch(combined, -1) {
+		addFailedCase(m[1])
+	}
 
 	if len(rep.FailedCases) > rep.FailedCount {
 		rep.FailedCount = len(rep.FailedCases)
@@ -181,12 +204,27 @@ func AnalyzeOutput(script string, exitCode int, output, errText string) AuditRep
 		rep.TotalDetected = sumCases
 	}
 
-	// 4. Líneas de error reales (incluso si exit == 0 y no hubo parser de test)
+	// 4. Líneas de error reales y banderas booleanas sospechosas (incluso si exit == 0)
 	seenErr := make(map[string]bool)
+	seenWarn := make(map[string]bool)
+	positiveFlags := 0
 	for _, rawLine := range strings.Split(combined, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
+		}
+		if rePosFlag.MatchString(line) {
+			positiveFlags++
+		}
+		if reNegFlag.MatchString(line) {
+			w := line
+			if len(w) > 220 {
+				w = w[:220] + "…"
+			}
+			if !seenWarn[w] {
+				seenWarn[w] = true
+				rep.WarningLines = append(rep.WarningLines, w)
+			}
 		}
 		if reExplicitFalseOK.MatchString(line) && !strings.Contains(strings.ToLower(line), "traceback") {
 			continue
@@ -205,20 +243,39 @@ func AnalyzeOutput(script string, exitCode int, output, errText string) AuditRep
 		}
 	}
 
+	// Si imprimió resultados booleanos (ej. "Valido: False") y TODOS fueron False sin ningún True ni tests,
+	// casi seguro hay un fallo lógico oculto en el código.
+	if exitCode == 0 && len(rep.WarningLines) > 0 && positiveFlags == 0 && rep.PassedCount == 0 {
+		rep.AllNegativeOutput = true
+		rep.HasHiddenFailures = true
+	}
+
 	if exitCode == 0 && (rep.FailedCount > 0 || len(rep.FailedCases) > 0 || len(rep.ErrorLines) > 0) {
 		rep.HasHiddenFailures = true
+	}
+
+	if exitCode == 0 && !rep.HasHiddenFailures && rep.PassedCount == 0 && rep.FailedCount == 0 {
+		rep.Unverified = true
 	}
 
 	switch {
 	case rep.TotalDetected > 0:
 		rep.SummaryLine = fmt.Sprintf("Casos: %d OK · %d FALLOS · %d omitidos (total %d, exit=%d)",
 			rep.PassedCount, rep.FailedCount, rep.SkippedCount, rep.TotalDetected, rep.ExitCode)
+	case rep.AllNegativeOutput:
+		rep.SummaryLine = fmt.Sprintf("FALLO OCULTO: exit=0 pero todas las validaciones devolvieron False (%d líneas, 0 True)", len(rep.WarningLines))
 	case rep.HasHiddenFailures:
 		rep.SummaryLine = fmt.Sprintf("AVISO: exit=0 pero se detectaron %d líneas de error/fallo", len(rep.ErrorLines))
 	case rep.ExitCode != 0:
 		rep.SummaryLine = fmt.Sprintf("Ejecución fallida (exit=%d, líneas de error: %d)", rep.ExitCode, len(rep.ErrorLines))
+	case rep.Unverified:
+		if len(rep.WarningLines) > 0 {
+			rep.SummaryLine = fmt.Sprintf("SIN PRUEBAS (exit=0, ok=0, %d avisos False) — NO verificado", len(rep.WarningLines))
+		} else {
+			rep.SummaryLine = "SIN PRUEBAS (exit=0, ok=0) — no se detectaron asserts ni tests automáticos"
+		}
 	default:
-		rep.SummaryLine = "Sin fallos detectados (exit=0)"
+		rep.SummaryLine = "OK (exit=0)"
 	}
 	return rep
 }
@@ -238,6 +295,15 @@ func FormatAuditReport(rep AuditReport) string {
 		for _, l := range rep.ErrorLines {
 			fmt.Fprintf(&b, "\n  - %s", l)
 		}
+	}
+	if len(rep.WarningLines) > 0 {
+		fmt.Fprintf(&b, "\nValidaciones en False detectadas (%d):", len(rep.WarningLines))
+		for _, l := range rep.WarningLines {
+			fmt.Fprintf(&b, "\n  ! %s", l)
+		}
+	}
+	if rep.Unverified {
+		b.WriteString("\nNota: no puede marcarse como [PROBADO] sin asserts/tests reales que pasen (ok > 0).")
 	}
 	return b.String()
 }

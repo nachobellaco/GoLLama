@@ -243,9 +243,27 @@ func (a *app) repairAndVerifyLoop(
 		})
 
 		verAudit := sandbox.AnalyzeOutput(task.Script, runRes.ExitCode, runRes.Output, errTextOf(runRes))
+		verOutPreview := truncateOneBlock(strings.TrimSpace(runRes.Output), 1200)
+		if verOutPreview == "" {
+			verOutPreview = "(sin salida)"
+		}
 		if !verAudit.HasFailures() {
+			if !verAudit.IsProven() {
+				a.logEvent("SANDBOX_UNVERIFIED", fmt.Sprintf("script=%s exit=0 dur=%s ok=0", task.Script, runRes.Duration.Round(time.Millisecond)))
+				a.emitLog(msgWarn, fmt.Sprintf("Terminó con exit=0 (%s) pero SIN pruebas automáticas (ok=0) · %s\nSalida real:\n%s",
+					runRes.Duration.Round(time.Millisecond), verAudit.SummaryLine, verOutPreview))
+				a.emitLog(msgWarn, "No se guarda como [PROBADO]: agrega asserts/tests reales que verifiquen cada caso esperado.")
+				task.Status = "error"
+				task.Result = "SIN PRUEBAS: " + verAudit.SummaryLine
+				_ = a.planStore.Save(plan)
+				a.emit(uiEvent{kind: evReloadPlan})
+				return false, fmt.Sprintf("%s\nAcciones: %s\nSalida:\n%s",
+					sandbox.FormatAuditReport(verAudit), strings.Join(actionNotes, ", "), runRes.Output)
+			}
+
 			a.logEvent("SANDBOX_VERIFIED", fmt.Sprintf("script=%s exit=0 dur=%s ok=%d", task.Script, runRes.Duration.Round(time.Millisecond), verAudit.PassedCount))
-			a.emitLog(msgOK, fmt.Sprintf("¡Verificado! %s funcionó (%s) · %s", task.Script, runRes.Duration.Round(time.Millisecond), verAudit.SummaryLine))
+			a.emitLog(msgOK, fmt.Sprintf("¡Verificado! %s funcionó (%s) · %s\nSalida real:\n%s",
+				task.Script, runRes.Duration.Round(time.Millisecond), verAudit.SummaryLine, verOutPreview))
 			task.Status = "ok"
 			task.Result = "OK tras reparación: " + verAudit.SummaryLine
 			_ = a.planStore.Save(plan)
@@ -256,8 +274,8 @@ func (a *app) repairAndVerifyLoop(
 			if a.truth != nil {
 				// Si había un fallo oculto (exit=0 pero con errores), guardarlo AUTOMÁTICAMENTE en Verdad (queda sin leer para avisar).
 				if hadHiddenFailure {
-					detail := fmt.Sprintf("Qué se encontró (fallo oculto aunque exit=0):\n%s\n\nCómo se arregló:\n%s\n\nVerificación final:\n%s",
-						hiddenDetail, solSummary, verAudit.SummaryLine)
+					detail := fmt.Sprintf("Qué se encontró (fallo oculto aunque exit=0):\n%s\n\nCómo se arregló:\n%s\n\nVerificación final:\n%s\nSalida real:\n%s",
+						hiddenDetail, solSummary, verAudit.SummaryLine, verOutPreview)
 					if _, ok := a.saveTruthWithCheck(workCtx, truth.Entry{
 						RoleAccess: "todos",
 						Lang:       firstNonEmpty(langTag, "general"),

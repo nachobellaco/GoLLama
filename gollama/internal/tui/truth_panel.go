@@ -816,11 +816,15 @@ func (a *app) startAuditScript(rawScript string) {
 			errTxt = runRes.Err.Error()
 		}
 		rep := sandbox.AnalyzeOutput(script, runRes.ExitCode, runRes.Output, errTxt)
-		a.logEvent("SANDBOX_AUDIT", fmt.Sprintf("script=%s exit=%d ok=%d fail=%d hidden=%v", script, runRes.ExitCode, rep.PassedCount, rep.FailedCount, rep.HasHiddenFailures))
+		a.logEvent("SANDBOX_AUDIT", fmt.Sprintf("script=%s exit=%d ok=%d fail=%d hidden=%v unverified=%v", script, runRes.ExitCode, rep.PassedCount, rep.FailedCount, rep.HasHiddenFailures, rep.Unverified))
 		formatted := sandbox.FormatAuditReport(rep)
+		outPreview := truncateOneBlock(strings.TrimSpace(runRes.Output), 1200)
+		if outPreview == "" {
+			outPreview = "(sin salida)"
+		}
 		lang := firstNonEmpty(sandbox.ScriptLang(script), "general")
 		if rep.HasFailures() {
-			a.emitLog(msgError, formatted)
+			a.emitLog(msgError, formatted+"\nSalida real:\n"+outPreview)
 			kind := truth.KindFailure
 			title := "Fallo en auditoría: " + script
 			if rep.HasHiddenFailures {
@@ -834,13 +838,13 @@ func (a *app) startAuditScript(rawScript string) {
 					Kind:       kind,
 					Title:      title,
 					Script:     script,
-					Result:     "Qué pasó: " + formatted + "\nEstado: pendiente de corrección.",
+					Result:     "Qué pasó: " + formatted + "\nSalida real:\n" + outPreview + "\nEstado: pendiente de corrección.",
 					Tags:       []string{"auditoria", "fallo", lang},
 					Reviewed:   true,
 				}, true, true)
 			}
-		} else {
-			a.emitLog(msgOK, formatted)
+		} else if rep.IsProven() {
+			a.emitLog(msgOK, formatted+"\nSalida real:\n"+outPreview)
 			if a.truth != nil && a.askConfirm(workCtx, "Guardar éxito probado en Verdad", fmt.Sprintf("%s · %s", script, rep.SummaryLine), "S: Guardar", "N: Omitir") {
 				a.saveTruthWithCheck(workCtx, truth.Entry{
 					RoleAccess: "todos",
@@ -853,6 +857,9 @@ func (a *app) startAuditScript(rawScript string) {
 					Reviewed:   true,
 				}, true, true)
 			}
+		} else {
+			a.emitLog(msgWarn, formatted+"\nSalida real:\n"+outPreview)
+			a.emitLog(msgWarn, "No se ofrece guardar como [PROBADO] porque no se detectaron asserts ni tests reales (ok=0).")
 		}
 		a.emit(uiEvent{kind: evDone})
 	}()
