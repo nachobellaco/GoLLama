@@ -61,7 +61,7 @@ var (
 	reTags        = regexp.MustCompile(`(?s)<[^>]+>`)
 	reSpaces      = regexp.MustCompile(`\s+`)
 	reHorizSpaces = regexp.MustCompile(`[ \t]+`)
-	reHeadOrPre   = regexp.MustCompile(`(?is)(?:<h([1-6])\b[^>]*>(.*?)</h\1>|<pre\b([^>]*)>(.*?)</pre>)`)
+	reHeadOrPre   = regexp.MustCompile(`(?is)(?:<h([1-6])\b[^>]*>(.*?)</h[1-6]>|<pre\b([^>]*)>(.*?)</pre>)`)
 	reParagraph  = regexp.MustCompile(`(?is)<(?:p|div|section|article)\b[^>]*>`)
 	reBreak      = regexp.MustCompile(`(?is)<br\b[^>]*>`)
 	reList       = regexp.MustCompile(`(?is)<li\b[^>]*>`)
