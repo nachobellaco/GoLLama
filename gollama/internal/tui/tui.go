@@ -365,7 +365,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 	a.logEvent("APP_START", fmt.Sprintf("GoLlama TUI iniciado · perfil=%s · M1=%s · M2=%s · embed=%s · ctx=%d · verdad=%s · log=%s",
 		cfg.ActiveProfile().Name, cfg.LlamaURL, cfg.LlamaCodeURL, cfg.EmbedURL, a.ctxBudget, truthStore.Engine(), evLog.Path()))
 
-	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo (modo único) · M1: %s (%d tok) · Verdad: %s · log: %s", cfg.LlamaURL, a.ctxM1.budget, truthStore.Engine(), evLog.Path()))
+	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo (modo único) · M1: %s (%d tok) · Verdad: %s · log: %s", cfg.LlamaURL, a.ctxM1.effectiveBudget(), truthStore.Engine(), evLog.Path()))
 	a.addLog(msgSystem, "Botones abajo: F2 3M · F4 Sandbox · F7 Memoria · Verdad (5MB) · Sesiones · Ajustes · Compactar · Log · Exportar.")
 	if planErr != nil {
 		a.logEvent("PLAN_WARN", planErr.Error())
@@ -424,7 +424,7 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 	if len(a.messages) > 0 {
 		_, _ = a.saveCurrentSession(true)
 	}
-	a.logEvent("APP_EXIT", fmt.Sprintf("Sesión cerrada · M1=%d/%d · M2=%d/%d · sesión_tok=%d", a.ctxM1.used, a.ctxM1.budget, a.ctxM2.used, a.ctxM2.budget, a.sessionTokens))
+	a.logEvent("APP_EXIT", fmt.Sprintf("Sesión cerrada · M1=%d/%d · M2=%d/%d · sesión_tok=%d", a.ctxM1.used, a.ctxM1.effectiveBudget(), a.ctxM2.used, a.ctxM2.effectiveBudget(), a.sessionTokens))
 	return nil
 }
 
@@ -582,11 +582,14 @@ func (a *app) handleUIEvent(ev uiEvent) {
 				slot = "M1"
 			}
 			mc := a.ctxForSlot(slot)
-			mc.budget = ev.tokens
-			if slot == a.activeModelSlot() {
-				a.ctxBudget = ev.tokens
+			mc.serverBudget = ev.tokens
+			if !mc.userAdjusted || mc.budget <= 0 || mc.budget > ev.tokens {
+				mc.budget = ev.tokens
 			}
-			a.logEvent("CTX_BUDGET", fmt.Sprintf("slot=%s n_ctx=%d tok", slot, ev.tokens))
+			if slot == a.activeModelSlot() {
+				a.ctxBudget = mc.effectiveBudget()
+			}
+			a.logEvent("CTX_BUDGET", fmt.Sprintf("slot=%s n_ctx=%d efectivo=%d tok", slot, ev.tokens, mc.effectiveBudget()))
 		}
 	case evSetCtxUsed:
 		if ev.tokens >= 0 {
@@ -605,11 +608,12 @@ func (a *app) handleUIEvent(ev uiEvent) {
 				a.lastTurnTokens = ev.tokens
 			}
 			mc.used = ev.tokens
+			eff := mc.effectiveBudget()
 			if slot == a.activeModelSlot() {
 				a.ctxUsed = mc.used
-				a.ctxBudget = mc.budget
+				a.ctxBudget = eff
 			}
-			a.logEvent("CTX_DRAIN", fmt.Sprintf("slot=%s usados=%d restante=%d/%d delta=%+d", slot, mc.used, mc.remaining(), mc.budget, delta))
+			a.logEvent("CTX_DRAIN", fmt.Sprintf("slot=%s usados=%d restante=%d/%d delta=%+d", slot, mc.used, mc.remaining(), eff, delta))
 			if mc.ratio() < 0.25 && len(a.history) >= 4 {
 				if a.autoCompact {
 					a.pendingAutoCompact = true
@@ -630,11 +634,12 @@ func (a *app) handleUIEvent(ev uiEvent) {
 			mc := a.ctxForSlot(slot)
 			mc.used += ev.tokens
 			mc.last = ev.tokens
+			eff := mc.effectiveBudget()
 			a.ctxUsed = mc.used
-			a.ctxBudget = mc.budget
+			a.ctxBudget = eff
 			a.lastTurnTokens = ev.tokens
 			a.sessionTokens += ev.tokens
-			a.logEvent("CTX_DRAIN", fmt.Sprintf("slot=%s +%d tok -> usados=%d restante=%d/%d sesion=%d", slot, ev.tokens, mc.used, mc.remaining(), mc.budget, a.sessionTokens))
+			a.logEvent("CTX_DRAIN", fmt.Sprintf("slot=%s +%d tok -> usados=%d restante=%d/%d sesion=%d", slot, ev.tokens, mc.used, mc.remaining(), eff, a.sessionTokens))
 		}
 	case evPortHealth:
 		if ev.health != nil {
@@ -1230,8 +1235,8 @@ func (a *app) executeAction(action string) {
 		a.ctxUsed = 0
 		a.lastTurnTokens = 0
 		a.compactPrompted = false
-		a.logEvent("CTX_RESET", fmt.Sprintf("vista y contexto reiniciados (M1=%d M2=%d)", a.ctxM1.budget, a.ctxM2.budget))
-		a.addLog(msgSystem, fmt.Sprintf("Vista reiniciada (guardada en Sesiones) · M1:%d/%d · M2:%d/%d tok.", a.ctxM1.budget, a.ctxM1.budget, a.ctxM2.budget, a.ctxM2.budget))
+		a.logEvent("CTX_RESET", fmt.Sprintf("vista y contexto reiniciados (M1=%d M2=%d)", a.ctxM1.effectiveBudget(), a.ctxM2.effectiveBudget()))
+		a.addLog(msgSystem, fmt.Sprintf("Vista reiniciada (guardada en Sesiones) · M1:%d/%d · M2:%d/%d tok.", a.ctxM1.effectiveBudget(), a.ctxM1.effectiveBudget(), a.ctxM2.effectiveBudget(), a.ctxM2.effectiveBudget()))
 	case "quit":
 		a.quitting = true
 	default:
@@ -1396,9 +1401,17 @@ func (a *app) handleSubmit(prompt string) {
 		return
 
 	case prompt == "/ctx" || prompt == "/tokens":
-		a.addLog(msgSystem, fmt.Sprintf("Contexto independiente (Embed no cuenta aquí) — M1 (%s): %d/%d tok disp. (usados:%d) | M2 (%s): %d/%d tok disp. (usados:%d) | Sesión: %d tok",
-			shortHostPort(a.cfg.LlamaURL), a.ctxM1.remaining(), a.ctxM1.budget, a.ctxM1.used,
-			shortHostPort(a.cfg.LlamaCodeURL), a.ctxM2.remaining(), a.ctxM2.budget, a.ctxM2.used,
+		srv1 := ""
+		if a.ctxM1.serverBudget > 0 {
+			srv1 = fmt.Sprintf(" srv:%d", a.ctxM1.serverBudget)
+		}
+		srv2 := ""
+		if a.ctxM2.serverBudget > 0 {
+			srv2 = fmt.Sprintf(" srv:%d", a.ctxM2.serverBudget)
+		}
+		a.addLog(msgSystem, fmt.Sprintf("Contexto independiente (Embed no cuenta aquí) — M1 (%s): %d/%d tok disp. (usados:%d%s) | M2 (%s): %d/%d tok disp. (usados:%d%s) | Sesión: %d tok",
+			shortHostPort(a.cfg.LlamaURL), a.ctxM1.remaining(), a.ctxM1.effectiveBudget(), a.ctxM1.used, srv1,
+			shortHostPort(a.cfg.LlamaCodeURL), a.ctxM2.remaining(), a.ctxM2.effectiveBudget(), a.ctxM2.used, srv2,
 			a.sessionTokens))
 		return
 
@@ -1419,13 +1432,7 @@ func (a *app) handleSubmit(prompt string) {
 			a.addLog(msgWarn, "Uso: /ctx [M1|M2] <512..1048576>  Ej: /ctx M2 4096")
 			return
 		}
-		mc := a.ctxForSlot(targetSlot)
-		mc.budget = n
-		if targetSlot == a.activeModelSlot() {
-			a.ctxBudget = n
-		}
-		a.logEvent("CTX_UPDATE", fmt.Sprintf("slot=%s budget=%d restante=%d", targetSlot, n, mc.remaining()))
-		a.addLog(msgOK, fmt.Sprintf("Límite CTX de %s fijado en %d tok (disponibles ahora: %d tok).", targetSlot, n, mc.remaining()))
+		a.applyCtxBudgetCommand(targetSlot, n)
 		return
 
 	case prompt == "/herramientas" || prompt == "/tools":
@@ -1445,8 +1452,8 @@ func (a *app) handleSubmit(prompt string) {
 		a.ctxUsed = 0
 		a.lastTurnTokens = 0
 		a.compactPrompted = false
-		a.logEvent("CTX_RESET", fmt.Sprintf("historial reiniciado (M1=%d M2=%d)", a.ctxM1.budget, a.ctxM2.budget))
-		a.addLog(msgOK, fmt.Sprintf("Historial reiniciado · M1:%d/%d · M2:%d/%d tok.", a.ctxM1.budget, a.ctxM1.budget, a.ctxM2.budget, a.ctxM2.budget))
+		a.logEvent("CTX_RESET", fmt.Sprintf("historial reiniciado (M1=%d M2=%d)", a.ctxM1.effectiveBudget(), a.ctxM2.effectiveBudget()))
+		a.addLog(msgOK, fmt.Sprintf("Historial reiniciado · M1:%d/%d · M2:%d/%d tok.", a.ctxM1.effectiveBudget(), a.ctxM1.effectiveBudget(), a.ctxM2.effectiveBudget(), a.ctxM2.effectiveBudget()))
 		return
 
 	case prompt == "/restablecer":
@@ -1458,7 +1465,7 @@ func (a *app) handleSubmit(prompt string) {
 		a.lastTurnTokens = 0
 		a.compactPrompted = false
 		a.logEvent("CONFIG_RESET", "restablecido a valores iniciales de charla")
-		a.addLog(msgOK, fmt.Sprintf("Ajustes restablecidos a charla · M1:%d/%d tok.", a.ctxM1.budget, a.ctxM1.budget))
+		a.addLog(msgOK, fmt.Sprintf("Ajustes restablecidos a charla · M1:%d/%d tok.", a.ctxM1.effectiveBudget(), a.ctxM1.effectiveBudget()))
 		return
 
 	case prompt == "/recargar":
@@ -1704,6 +1711,32 @@ func (a *app) handleSubmit(prompt string) {
 	a.startChatTurn(prompt)
 }
 
+func (a *app) applyCtxBudgetCommand(targetSlot string, n int) {
+	mc := a.ctxForSlot(targetSlot)
+	if mc.serverBudget > 0 && n > mc.serverBudget {
+		mc.budget = mc.serverBudget
+		mc.userAdjusted = false
+		if targetSlot == a.activeModelSlot() {
+			a.ctxBudget = mc.effectiveBudget()
+		}
+		a.logEvent("CTX_LIMIT_CLAMPED", fmt.Sprintf("slot=%s solicitado=%d server_n_ctx=%d", targetSlot, n, mc.serverBudget))
+		a.addLog(msgWarn, fmt.Sprintf("llama-server (%s) arrancó con n_ctx=%d y por API HTTP no puede ampliarse en vivo a %d. GoLlama mantiene el tope real en %d para evitar errores 400.\nPara usar %d tokens, reinicia llama-server con: -c %d",
+			targetSlot, mc.serverBudget, n, mc.serverBudget, n, n))
+		return
+	}
+	mc.budget = n
+	mc.userAdjusted = true
+	if targetSlot == a.activeModelSlot() {
+		a.ctxBudget = mc.effectiveBudget()
+	}
+	a.logEvent("CTX_UPDATE", fmt.Sprintf("slot=%s budget=%d server=%d restante=%d", targetSlot, n, mc.serverBudget, mc.remaining()))
+	if mc.serverBudget > 0 {
+		a.addLog(msgOK, fmt.Sprintf("Presupuesto CTX de %s fijado en %d tok (tope servidor: %d · disp: %d tok).", targetSlot, n, mc.serverBudget, mc.remaining()))
+	} else {
+		a.addLog(msgOK, fmt.Sprintf("Presupuesto local CTX de %s fijado en %d tok (disp: %d tok · asegúrate de iniciar llama-server con -c >= %d).", targetSlot, n, mc.remaining(), n))
+	}
+}
+
 func (a *app) profileSummaryLine() string {
 	p := a.cfg.ActiveProfile()
 	model := p.Model
@@ -1712,9 +1745,11 @@ func (a *app) profileSummaryLine() string {
 	}
 	activeTools := llama.ToolsFromNames(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL)
 	tokEst := llama.EstimateToolTokens(activeTools)
-	rem := max(0, a.ctxBudget-a.ctxUsed)
+	mc := a.ctxForSlot(a.activeModelSlot())
+	eff := mc.effectiveBudget()
+	rem := max(0, eff-mc.used)
 	return fmt.Sprintf("Perfil %s | modelo: %s | temp %.2f | max_tokens %d | herram %d/4 (~%d tok) | Ctx: %d/%d tok (sesión: %d)",
-		p.Label, model, p.Temperature, p.MaxTokens, p.ActiveToolsCount(), tokEst, rem, a.ctxBudget, a.sessionTokens)
+		p.Label, model, p.Temperature, p.MaxTokens, p.ActiveToolsCount(), tokEst, rem, eff, a.sessionTokens)
 }
 
 func (a *app) handleToolsCommand(rest string) {
@@ -2372,10 +2407,41 @@ func (a *app) startChatTurn(prompt string) {
 		webSnap = &cp
 	}
 
+	activeSlot := a.activeModelSlot()
+	slotMC := a.ctxForSlot(activeSlot)
+	initialSlotBudget := slotMC.effectiveBudget()
+	initialServerKnown := slotMC.serverBudget > 0
+
 	go func() {
 		defer cancel()
 		userPrompt := prompt
 		forceNoTools := false
+		effectiveBudget := initialSlotBudget
+
+		// Si aún no conocemos el n_ctx real del servidor activo, consultarlo antes de dimensionar /web o archivos.
+		resolveBudgetForClient := func(cl *llama.Client, slot string) int {
+			curMC := a.ctxForSlot(slot)
+			b := curMC.effectiveBudget()
+			if curMC.serverBudget <= 0 && cl != nil {
+				pCtx, pCancel := context.WithTimeout(workCtx, 900*time.Millisecond)
+				nCtx, pErr := cl.ContextSize(pCtx)
+				pCancel()
+				if pErr == nil && nCtx >= 512 && nCtx <= 1048576 {
+					a.emit(uiEvent{kind: evSetCtxBudget, modelSlot: slot, tokens: nCtx})
+					if b <= 0 || nCtx < b || !curMC.userAdjusted {
+						b = nCtx
+					}
+				}
+			}
+			if b <= 0 {
+				return 4096
+			}
+			return b
+		}
+		if !initialServerKnown && a.router != nil && a.router.primary != nil && activeSlot == "M1" {
+			effectiveBudget = resolveBudgetForClient(a.router.primary, "M1")
+		}
+		webFetchChars, webPromptChars := computeWebCharBudgets(effectiveBudget, active.MaxTokens)
 
 		switch {
 		case strings.HasPrefix(prompt, "/buscar "):
@@ -2537,20 +2603,20 @@ func (a *app) startChatTurn(prompt string) {
 				}
 			}
 			a.emit(uiEvent{kind: evStatus, status: "Consultando URL..."})
-			page, err := websearch.FetchURL(workCtx, targetURL, 12000)
+			page, err := websearch.FetchURL(workCtx, targetURL, webFetchChars)
 			if err != nil {
 				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w", err)})
 				return
 			}
 			a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-			formatted := websearch.FormatPageForPrompt(page)
+			formatted := websearch.FormatPageForPromptBudget(page, webPromptChars)
 			pageTok := estimateTokens(formatted)
-			a.logEvent("WEB_FETCH", fmt.Sprintf("url=%s tok~%d topics=%d ex=%d", page.URL, pageTok, len(page.Topics), len(page.Examples)))
+			a.logEvent("WEB_FETCH", fmt.Sprintf("url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, effectiveBudget, len(page.Topics), len(page.Examples)))
 			a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
 			if page.Title != "" {
-				a.emitLog(msgOK, fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos de código · ~%d tok", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok))
+				a.emitLog(msgOK, fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos de código · ~%d tok (ctx %d)", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok, effectiveBudget))
 			} else {
-				a.emitLog(msgOK, fmt.Sprintf("Página: %s · %d temas · %d ejemplos de código · ~%d tok", page.URL, len(page.Topics), len(page.Examples), pageTok))
+				a.emitLog(msgOK, fmt.Sprintf("Página: %s · %d temas · %d ejemplos de código · ~%d tok (ctx %d)", page.URL, len(page.Topics), len(page.Examples), pageTok, effectiveBudget))
 			}
 			a.emitLog(msgSystem, "Tip: escribe 'dime los temas que aborda', /web temas, o /web ejemplos para ver los códigos.")
 			userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, formatted)
@@ -2571,7 +2637,8 @@ func (a *app) startChatTurn(prompt string) {
 					instruction = "Resume los puntos principales de este archivo en español."
 				}
 			}
-			content, totalRunes, truncated, err := readLocalTextFile(filePath, maxFilePromptChars)
+			fileLimit := min(maxFilePromptChars, webPromptChars+1500)
+			content, totalRunes, truncated, err := readLocalTextFile(filePath, fileLimit)
 			if err != nil {
 				a.emit(uiEvent{kind: evDone, err: err})
 				return
@@ -2580,7 +2647,7 @@ func (a *app) startChatTurn(prompt string) {
 			a.logEvent("FILE_READ", fmt.Sprintf("file=%s runes=%d trunc=%v tok~%d", filepath.Base(filePath), totalRunes, truncated, fileTok))
 			a.emit(uiEvent{kind: evAddTokens, tokens: fileTok})
 			if truncated {
-				a.emitLog(msgSystem, fmt.Sprintf("Archivo cargado: %s (%d de %d car., truncado · ~%d tok).", filepath.Base(filePath), maxFilePromptChars, totalRunes, fileTok))
+				a.emitLog(msgSystem, fmt.Sprintf("Archivo cargado: %s (%d de %d car., truncado · ~%d tok).", filepath.Base(filePath), fileLimit, totalRunes, fileTok))
 			} else {
 				a.emitLog(msgSystem, fmt.Sprintf("Archivo cargado: %s (%d car. · ~%d tok).", filepath.Base(filePath), totalRunes, fileTok))
 			}
@@ -2593,15 +2660,15 @@ func (a *app) startChatTurn(prompt string) {
 		case !strings.HasPrefix(prompt, "/"):
 			if targetURL, question, ok := extractDirectURLIntent(prompt); ok {
 				a.emit(uiEvent{kind: evStatus, status: "Leyendo página..."})
-				page, err := websearch.FetchURL(workCtx, targetURL, 12000)
+				page, err := websearch.FetchURL(workCtx, targetURL, webFetchChars)
 				if err != nil {
 					a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w (no se usó el modelo para evitar inventar)", err)})
 					return
 				}
 				a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-				formatted := websearch.FormatPageForPrompt(page)
+				formatted := websearch.FormatPageForPromptBudget(page, webPromptChars)
 				pageTok := estimateTokens(formatted)
-				a.logEvent("WEB_FETCH", fmt.Sprintf("auto url=%s tok~%d topics=%d ex=%d", page.URL, pageTok, len(page.Topics), len(page.Examples)))
+				a.logEvent("WEB_FETCH", fmt.Sprintf("auto url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, effectiveBudget, len(page.Topics), len(page.Examples)))
 				a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
 				if page.Title != "" {
 					a.emitLog(msgOK, fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos · lectura auto (~%d tok)", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok))
@@ -2624,8 +2691,10 @@ func (a *app) startChatTurn(prompt string) {
 		reqMsgs := make([]llama.Message, 0, len(historySnap)+1)
 		reqMsgs = append(reqMsgs, llama.Message{Role: "system", Content: sysText})
 		reqMsgs = append(reqMsgs, historySnap...)
+		turnStartIdx := max(1, len(reqMsgs)-1)
 
 		activeClient, targetLabel, modelSlot := a.router.forRoleWithSlot(workCtx, &cfgSnapshot, active.Name, a.emitLog)
+		effectiveBudget = resolveBudgetForClient(activeClient, modelSlot)
 		var tools []llama.Tool
 		if !forceNoTools {
 			t := active.Tools
@@ -2634,6 +2703,16 @@ func (a *app) startChatTurn(prompt string) {
 
 		start := time.Now()
 		for round := 0; round < 3; round++ {
+			var trimNote string
+			var trimmed bool
+			reqMsgs, trimNote, trimmed = fitMessagesToBudget(reqMsgs, turnStartIdx, tools, effectiveBudget, active.MaxTokens)
+			if trimmed {
+				a.logEvent("CTX_TRIM", fmt.Sprintf("slot=%s budget=%d note=%q", modelSlot, effectiveBudget, trimNote))
+				a.emitLog(msgWarn, trimNote)
+			}
+			estPromptTok := estimateRequestPromptTokens(reqMsgs, tools)
+			reqMaxTokens := safeReqMaxTokens(active.MaxTokens, estPromptTok, effectiveBudget)
+
 			a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Generando (%s %s @ %s)...", modelSlot, active.Name, shortHostPort(targetLabel))})
 			a.emit(uiEvent{kind: evStartStream, prefix: "IA > "})
 
@@ -2653,7 +2732,7 @@ func (a *app) startChatTurn(prompt string) {
 				Stream:        true,
 				Temperature:   active.Temperature,
 				TopP:          active.TopP,
-				MaxTokens:     active.MaxTokens,
+				MaxTokens:     reqMaxTokens,
 				RepeatPenalty: active.RepeatPenalty,
 			}, func(delta string, _ llama.StreamChunk) error {
 				a.emit(uiEvent{kind: evDelta, text: delta})
@@ -2665,8 +2744,47 @@ func (a *app) startChatTurn(prompt string) {
 					a.emit(uiEvent{kind: evDone})
 					return
 				}
-				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error de inferencia: %w", err)})
-				return
+				if pTok, nCtx, ok := parseContextExceededError(err); ok {
+					effectiveBudget = nCtx
+					a.emit(uiEvent{kind: evSetCtxBudget, modelSlot: modelSlot, tokens: nCtx})
+					a.logEvent("CTX_OVERFLOW_RETRY", fmt.Sprintf("slot=%s server_n_ctx=%d sent=%d", modelSlot, nCtx, pTok))
+					a.emitLog(msgWarn, fmt.Sprintf("llama-server (%s) tiene n_ctx real = %d tok (el envío ocupó %d tok). Ajustando al límite real (%d) y reintentando con contexto compacto...",
+						modelSlot, nCtx, pTok, nCtx))
+
+					// Calcular recorte proporcional usando el conteo real del servidor para garantizar que entre en nCtx.
+					reserveOut := min(active.MaxTokens, max(256, nCtx/4))
+					targetTok := max(320, nCtx-reserveOut-220)
+					if pTok > targetTok {
+						scaled := int(float64(estPromptTok) * (float64(targetTok) / float64(pTok)) * 0.85)
+						if scaled < targetTok {
+							targetTok = max(280, scaled)
+						}
+					}
+					reqMsgs, _, _ = fitMessagesToBudget(reqMsgs, len(reqMsgs)-1, tools, targetTok+reserveOut+140, active.MaxTokens)
+					reqMaxTokens = safeReqMaxTokens(active.MaxTokens, estimateRequestPromptTokens(reqMsgs, tools), nCtx)
+					a.emit(uiEvent{kind: evStartStream, prefix: "IA > "})
+					res, err = activeClient.ChatStream(workCtx, llama.ChatRequest{
+						Model:         active.Model,
+						Messages:      reqMsgs,
+						Tools:         tools,
+						Stream:        true,
+						Temperature:   active.Temperature,
+						TopP:          active.TopP,
+						MaxTokens:     reqMaxTokens,
+						RepeatPenalty: active.RepeatPenalty,
+					}, func(delta string, _ llama.StreamChunk) error {
+						a.emit(uiEvent{kind: evDelta, text: delta})
+						return nil
+					})
+				}
+				if err != nil {
+					if workCtx.Err() != nil {
+						a.emit(uiEvent{kind: evDone})
+						return
+					}
+					a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error de inferencia: %w", err)})
+					return
+				}
 			}
 
 			promptTok, genTok, totalTok, approx := responseTokenStats(res, reqMsgs, tools)
@@ -2808,12 +2926,13 @@ func (a *app) startChatTurn(prompt string) {
 					}
 					var args fetchWebArgs
 					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-					page, err := websearch.FetchURL(workCtx, args.URL, 12000)
+					tFetch, tPrompt := computeWebCharBudgets(effectiveBudget, active.MaxTokens)
+					page, err := websearch.FetchURL(workCtx, args.URL, tFetch)
 					if err != nil {
 						toolOutput = fmt.Sprintf("Error leyendo la página: %v", err)
 					} else {
 						a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-						toolOutput = websearch.FormatPageForPrompt(page)
+						toolOutput = websearch.FormatPageForPromptBudget(page, tPrompt)
 					}
 					tTok := estimateTokens(toolOutput)
 					a.logEvent("TOOL_CALL", fmt.Sprintf("leer_pagina url=%s tok~%d", args.URL, tTok))
@@ -3340,15 +3459,15 @@ func (a *app) render() {
 			m2Mark = "*"
 		}
 		ctxLine = fmt.Sprintf(" %sM1[%s]%d/%d | %sM2[%s]%d/%d | ses:%d",
-			m1Mark, makeBar(&a.ctxM1, 7), a.ctxM1.remaining(), a.ctxM1.budget,
-			m2Mark, makeBar(&a.ctxM2, 7), a.ctxM2.remaining(), a.ctxM2.budget,
+			m1Mark, makeBar(&a.ctxM1, 7), a.ctxM1.remaining(), a.ctxM1.effectiveBudget(),
+			m2Mark, makeBar(&a.ctxM2, 7), a.ctxM2.remaining(), a.ctxM2.effectiveBudget(),
 			a.sessionTokens)
 	} else {
 		bw := 14
 		if w < 64 {
 			bw = 7
 		}
-		ctxLine = fmt.Sprintf(" %s [%s] %d/%d tok disp.", slot, makeBar(activeMC, bw), activeMC.remaining(), activeMC.budget)
+		ctxLine = fmt.Sprintf(" %s [%s] %d/%d tok disp.", slot, makeBar(activeMC, bw), activeMC.remaining(), activeMC.effectiveBudget())
 		if w >= 66 {
 			ctxLine += fmt.Sprintf(" (us:%d", activeMC.used)
 			if activeMC.last > 0 {
@@ -4041,9 +4160,9 @@ func (a *app) exportChat() {
 	fmt.Fprintf(&sb, "Sandbox: %s (%s)\n", sbState, a.cfg.SandboxDir)
 	fmt.Fprintf(&sb, "Herramientas activas: %d/4\n", p.ActiveToolsCount())
 	fmt.Fprintf(&sb, "Contexto M1 (%s): %d/%d tok disp. (usados: %d)\n",
-		shortHostPort(a.cfg.LlamaURL), a.ctxM1.remaining(), a.ctxM1.budget, a.ctxM1.used)
+		shortHostPort(a.cfg.LlamaURL), a.ctxM1.remaining(), a.ctxM1.effectiveBudget(), a.ctxM1.used)
 	fmt.Fprintf(&sb, "Contexto M2 (%s): %d/%d tok disp. (usados: %d)\n",
-		shortHostPort(a.cfg.LlamaCodeURL), a.ctxM2.remaining(), a.ctxM2.budget, a.ctxM2.used)
+		shortHostPort(a.cfg.LlamaCodeURL), a.ctxM2.remaining(), a.ctxM2.effectiveBudget(), a.ctxM2.used)
 	fmt.Fprintf(&sb, "Total acumulado sesión: %d tok (Embed no consume CTX de chat)\n", a.sessionTokens)
 	sb.WriteString("\n=== CONVERSACIÓN ===\n")
 	if len(a.messages) == 0 {
@@ -4515,7 +4634,178 @@ func estimateTokens(text string) int {
 	if t == "" {
 		return 0
 	}
-	return max(1, (len(t)+3)/4)
+	return max(1, (len(t)+2)/3+strings.Count(t, "\n")/4)
+}
+
+var (
+	rePromptTokErr = regexp.MustCompile(`"n_prompt_tokens"\s*:\s*(\d+)`)
+	reNCtxErr      = regexp.MustCompile(`"n_ctx"\s*:\s*(\d+)`)
+	reParensCtxErr = regexp.MustCompile(`\((\d+)\s+tokens\).*?\((\d+)\s+tokens\)`)
+)
+
+func parseContextExceededError(err error) (promptTok int, nCtx int, ok bool) {
+	if err == nil {
+		return 0, 0, false
+	}
+	s := err.Error()
+	if !strings.Contains(s, "exceed_context_size_error") && !strings.Contains(s, "exceeds the available context size") {
+		return 0, 0, false
+	}
+	if m := rePromptTokErr.FindStringSubmatch(s); len(m) >= 2 {
+		promptTok, _ = strconv.Atoi(m[1])
+	}
+	if m := reNCtxErr.FindStringSubmatch(s); len(m) >= 2 {
+		nCtx, _ = strconv.Atoi(m[1])
+	}
+	if promptTok == 0 || nCtx == 0 {
+		if m := reParensCtxErr.FindStringSubmatch(s); len(m) >= 3 {
+			if promptTok == 0 {
+				promptTok, _ = strconv.Atoi(m[1])
+			}
+			if nCtx == 0 {
+				nCtx, _ = strconv.Atoi(m[2])
+			}
+		}
+	}
+	return promptTok, nCtx, nCtx >= 256
+}
+
+func computeWebCharBudgets(effectiveCtx int, maxOut int) (fetchChars int, promptChars int) {
+	if effectiveCtx <= 0 {
+		effectiveCtx = 4096
+	}
+	reserveOut := min(maxOut, max(256, effectiveCtx/4))
+	reserveOverhead := 750
+	availTok := effectiveCtx - reserveOut - reserveOverhead
+	if availTok < 700 {
+		availTok = max(450, effectiveCtx/2)
+	}
+	promptChars = availTok * 2
+	if promptChars < 1600 {
+		promptChars = 1600
+	}
+	if promptChars > 14000 {
+		promptChars = 14000
+	}
+	fetchChars = max(8000, min(12000, promptChars*2))
+	return fetchChars, promptChars
+}
+
+func estimateRequestPromptTokens(msgs []llama.Message, tools []llama.Tool) int {
+	sum := llama.EstimateToolTokens(tools)
+	for _, m := range msgs {
+		sum += estimateTokens(m.Content) + 4
+		for _, tc := range m.ToolCalls {
+			sum += estimateTokens(tc.Function.Name) + estimateTokens(tc.Function.Arguments) + 6
+		}
+	}
+	return sum
+}
+
+func safeReqMaxTokens(requested int, estPromptTok int, budget int) int {
+	if requested <= 0 {
+		requested = 512
+	}
+	if budget <= 0 {
+		return requested
+	}
+	avail := budget - estPromptTok - 64
+	if avail < 128 {
+		avail = 128
+	}
+	if requested > avail {
+		return avail
+	}
+	return requested
+}
+
+func truncateRunesForTokens(s string, maxTok int) string {
+	if maxTok <= 0 {
+		return ""
+	}
+	maxRunes := maxTok * 2
+	if maxRunes < 120 {
+		maxRunes = 120
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	note := "\n\n[...recortado automáticamente para ajustarse al contexto real del modelo...]"
+	noteLen := len([]rune(note))
+	keep := maxRunes - noteLen
+	if keep < 80 {
+		keep = 80
+	}
+	if keep > len(r) {
+		keep = len(r)
+	}
+	return string(r[:keep]) + note
+}
+
+func fitMessagesToBudget(msgs []llama.Message, protectFromIdx int, tools []llama.Tool, budget int, maxOut int) ([]llama.Message, string, bool) {
+	if len(msgs) == 0 || budget <= 0 {
+		return msgs, "", false
+	}
+	reserveOut := min(maxOut, max(256, budget/4))
+	maxPromptTok := budget - reserveOut - 140
+	if maxPromptTok < 384 {
+		maxPromptTok = max(256, budget-256)
+	}
+
+	out := append([]llama.Message(nil), msgs...)
+	if estimateRequestPromptTokens(out, tools) <= maxPromptTok {
+		return out, "", false
+	}
+
+	droppedTurns := 0
+	limitIdx := protectFromIdx
+	if limitIdx >= len(out) {
+		limitIdx = len(out) - 1
+	}
+	for limitIdx > 1 && estimateRequestPromptTokens(out, tools) > maxPromptTok {
+		out = append(out[:1], out[2:]...)
+		limitIdx--
+		droppedTurns++
+	}
+
+	trimmedSys := false
+	trimmedCur := false
+	if estimateRequestPromptTokens(out, tools) > maxPromptTok && out[0].Role == "system" {
+		sysCap := max(220, maxPromptTok/4)
+		if estimateTokens(out[0].Content) > sysCap {
+			out[0].Content = truncateRunesForTokens(out[0].Content, sysCap)
+			trimmedSys = true
+		}
+	}
+
+	if estimateRequestPromptTokens(out, tools) > maxPromptTok && len(out) > 1 {
+		lastIdx := len(out) - 1
+		otherTok := estimateRequestPromptTokens(out[:lastIdx], tools) + 8
+		availForLast := maxPromptTok - otherTok
+		if availForLast < 220 {
+			availForLast = 220
+		}
+		if estimateTokens(out[lastIdx].Content) > availForLast {
+			out[lastIdx].Content = truncateRunesForTokens(out[lastIdx].Content, availForLast)
+			trimmedCur = true
+		}
+	}
+
+	var notes []string
+	if droppedTurns > 0 {
+		notes = append(notes, fmt.Sprintf("%d mensajes previos omitidos", droppedTurns))
+	}
+	if trimmedSys {
+		notes = append(notes, "contexto de sistema compactado")
+	}
+	if trimmedCur {
+		notes = append(notes, "contenido actual recortado")
+	}
+	if len(notes) == 0 {
+		return out, "", false
+	}
+	return out, fmt.Sprintf("Ajuste automático al límite real de contexto (%d tok): %s.", budget, strings.Join(notes, ", ")), true
 }
 
 func responseTokenStats(res llama.StreamResult, reqMsgs []llama.Message, tools []llama.Tool) (promptTok, genTok, totalTok int, approx bool) {

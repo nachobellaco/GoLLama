@@ -596,35 +596,123 @@ func FormatResultsForPrompt(query string, results []Result) string {
 
 // FormatPageForPrompt formatea el texto extraído de una URL con índice de temas y catálogo de ejemplos.
 func FormatPageForPrompt(page PageContent) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "=== FUENTE FIABLE DE CONOCIMIENTO ===\nURL: %s", page.URL)
+	return FormatPageForPromptBudget(page, 0)
+}
+
+// FormatPageForPromptBudget formatea la URL extraída ajustándose a maxTotalChars (en runas) si es > 0,
+// priorizando siempre el índice de temas y ejemplos compactos para que quepan en n_ctx.
+func FormatPageForPromptBudget(page PageContent, maxTotalChars int) string {
+	var head strings.Builder
+	fmt.Fprintf(&head, "=== FUENTE FIABLE DE CONOCIMIENTO ===\nURL: %s", page.URL)
 	if page.Title != "" {
-		fmt.Fprintf(&b, "\nTítulo: %s", page.Title)
+		fmt.Fprintf(&head, "\nTítulo: %s", page.Title)
 	}
-	b.WriteString("\n\n")
+	head.WriteString("\n\n")
 
+	var topicsBlock strings.Builder
 	if len(page.Topics) > 0 {
-		b.WriteString("--- TEMAS Y SECCIONES ABORDADAS EN ESTA FUENTE ---\n")
+		topicsBlock.WriteString("--- TEMAS Y SECCIONES ABORDADAS EN ESTA FUENTE ---\n")
 		for i, t := range page.Topics {
-			fmt.Fprintf(&b, "%d. %s\n", i+1, t)
+			fmt.Fprintf(&topicsBlock, "%d. %s\n", i+1, t)
 		}
-		b.WriteString("\n")
+		topicsBlock.WriteString("\n")
 	}
 
+	instructions := "\n\nINSTRUCCIONES PARA RESPONDER CON EXACTITUD:" +
+		"\n1. Si el usuario pregunta qué temas aborda la página, enumera de forma ordenada los temas listados arriba." +
+		"\n2. Si el usuario pide citar los ejemplos encontrados en cada tema, reproduce con fidelidad los bloques de código exactos indicando su número de ejemplo y sección." +
+		"\n3. Si el usuario indica guardar un ejemplo, sugiérele el comando para guardarlo citando esta URL de procedencia (ej: /web guardar <#ejemplo> o /guardar archivo sandbox/<nombre>)." +
+		"\n4. Basa todas tus explicaciones estrictamente en esta fuente fiable."
+
+	// Sin tope explícito: comportamiento completo.
+	if maxTotalChars <= 0 {
+		var b strings.Builder
+		b.WriteString(head.String())
+		b.WriteString(topicsBlock.String())
+		if len(page.Examples) > 0 {
+			b.WriteString("--- CATÁLOGO DE EJEMPLOS DE CÓDIGO EXTRAÍDOS ---\n")
+			for _, ex := range page.Examples {
+				fmt.Fprintf(&b, "[Ejemplo %d] Sección: %s (lenguaje: %s)\n```%s\n%s\n```\n\n", ex.Index, ex.Section, ex.Lang, ex.Lang, ex.Code)
+			}
+		}
+		b.WriteString("--- CONTENIDO ESTRUCTURADO ---\n")
+		b.WriteString(page.Text)
+		b.WriteString(instructions)
+		return b.String()
+	}
+
+	trimRunes := func(s string, limit int) string {
+		if limit <= 0 {
+			return ""
+		}
+		r := []rune(s)
+		if len(r) <= limit {
+			return s
+		}
+		if limit <= 1 {
+			return "…"
+		}
+		return string(r[:limit-1]) + "…"
+	}
+
+	headStr := head.String()
+	topicsStr := topicsBlock.String()
+	fixedRunes := len([]rune(headStr)) + len([]rune(instructions)) + 64
+	remRunes := maxTotalChars - fixedRunes
+	if remRunes < 400 {
+		remRunes = 400
+	}
+
+	// Reservar temas completos salvo que sean desproporcionados (>45% del presupuesto).
+	topicsMax := (remRunes * 45) / 100
+	if len([]rune(topicsStr)) > topicsMax {
+		topicsStr = trimRunes(topicsStr, topicsMax) + "\n"
+	}
+	remRunes -= len([]rune(topicsStr))
+	if remRunes < 200 {
+		remRunes = 200
+	}
+
+	var exBlock strings.Builder
 	if len(page.Examples) > 0 {
-		b.WriteString("--- CATÁLOGO DE EJEMPLOS DE CÓDIGO EXTRAÍDOS ---\n")
-		for _, ex := range page.Examples {
-			fmt.Fprintf(&b, "[Ejemplo %d] Sección: %s (lenguaje: %s)\n```%s\n%s\n```\n\n", ex.Index, ex.Section, ex.Lang, ex.Lang, ex.Code)
+		exBudget := (remRunes * 45) / 100
+		if strings.TrimSpace(page.Text) == "" {
+			exBudget = remRunes
+		}
+		exHeader := "--- CATÁLOGO DE EJEMPLOS DE CÓDIGO EXTRAÍDOS ---\n"
+		if exBudget > len([]rune(exHeader))+80 {
+			exBlock.WriteString(exHeader)
+			usedEx := len([]rune(exHeader))
+			omitted := 0
+			for _, ex := range page.Examples {
+				entry := fmt.Sprintf("[Ejemplo %d] Sección: %s (lenguaje: %s)\n```%s\n%s\n```\n\n", ex.Index, ex.Section, ex.Lang, ex.Lang, ex.Code)
+				entryRunes := len([]rune(entry))
+				if usedEx+entryRunes > exBudget {
+					omitted++
+					continue
+				}
+				exBlock.WriteString(entry)
+				usedEx += entryRunes
+			}
+			if omitted > 0 {
+				fmt.Fprintf(&exBlock, "(+%d ejemplos adicionales disponibles con /web ejemplos o /web guardar <#>)\n\n", omitted)
+			}
+		} else {
+			fmt.Fprintf(&exBlock, "(%d ejemplos disponibles con /web ejemplos o /web guardar <#>)\n\n", len(page.Examples))
 		}
 	}
+	exStr := exBlock.String()
+	remForText := remRunes - len([]rune(exStr))
 
-	b.WriteString("--- CONTENIDO ESTRUCTURADO ---\n")
-	b.WriteString(page.Text)
-	b.WriteString("\n\nINSTRUCCIONES PARA RESPONDER CON EXACTITUD:")
-	b.WriteString("\n1. Si el usuario pregunta qué temas aborda la página, enumera de forma ordenada los temas listados arriba.")
-	b.WriteString("\n2. Si el usuario pide citar los ejemplos encontrados en cada tema, reproduce con fidelidad los bloques de código exactos indicando su número de ejemplo y sección.")
-	b.WriteString("\n3. Si el usuario indica guardar un ejemplo, sugiérele el comando para guardarlo citando esta URL de procedencia (ej: /web guardar <#ejemplo> o /guardar archivo sandbox/<nombre>).")
-	b.WriteString("\n4. Basa todas tus explicaciones estrictamente en esta fuente fiable.")
+	var b strings.Builder
+	b.WriteString(headStr)
+	b.WriteString(topicsStr)
+	b.WriteString(exStr)
+	if remForText > 80 && strings.TrimSpace(page.Text) != "" {
+		b.WriteString("--- CONTENIDO ESTRUCTURADO ---\n")
+		b.WriteString(trimRunes(page.Text, remForText-40))
+	}
+	b.WriteString(instructions)
 	return b.String()
 }
 

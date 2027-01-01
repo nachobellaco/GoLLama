@@ -11,20 +11,36 @@ import (
 )
 
 type modelCTX struct {
-	budget int
-	used   int
-	last   int
+	budget       int
+	serverBudget int  // n_ctx real reportado por llama-server (/props o error 400)
+	userAdjusted bool // true si el usuario bajó o ajustó manualmente el tope
+	used         int
+	last         int
+}
+
+func (m *modelCTX) effectiveBudget() int {
+	if m.serverBudget > 0 {
+		if m.budget > 0 && m.budget < m.serverBudget {
+			return m.budget
+		}
+		return m.serverBudget
+	}
+	if m.budget > 0 {
+		return m.budget
+	}
+	return 4096
 }
 
 func (m *modelCTX) remaining() int {
-	return max(0, m.budget-m.used)
+	return max(0, m.effectiveBudget()-m.used)
 }
 
 func (m *modelCTX) ratio() float64 {
-	if m.budget <= 0 {
+	b := m.effectiveBudget()
+	if b <= 0 {
 		return 1
 	}
-	r := float64(m.remaining()) / float64(m.budget)
+	r := float64(m.remaining()) / float64(b)
 	if r < 0 {
 		return 0
 	}
@@ -213,13 +229,22 @@ func (a *app) renderSettingsPanel(out *strings.Builder, width, height, startRow 
 		{" [+] ", ansiBgBtn, "cfg_maxtok_up"},
 	})
 
+	ctxLabel := fmt.Sprintf(" CTX %s: %d ", slot, mc.effectiveBudget())
+	if mc.serverBudget > 0 {
+		ctxLabel = fmt.Sprintf(" CTX %s: %d (srv:%d) ", slot, mc.effectiveBudget(), mc.serverBudget)
+	}
 	drawRow([]item{
-		{fmt.Sprintf(" CTX %s: %d ", slot, mc.budget), ansiBgPanel, ""},
+		{ctxLabel, ansiBgPanel, ""},
 		{" [2048] ", ansiBgBtn, "cfg_ctx:2048"},
 		{" [4096] ", ansiBgBtn, "cfg_ctx:4096"},
 		{" [8192] ", ansiBgBtn, "cfg_ctx:8192"},
 		{" [16384] ", ansiBgBtn, "cfg_ctx:16384"},
 	})
+	if mc.serverBudget > 0 {
+		writeLine(ansiFgMuted, fmt.Sprintf(" Nota: Temp/MaxTok aplican en vivo. CTX en %s tiene tope real n_ctx=%d en llama-server (subirlo exige -c <N> al lanzar el servidor).", slot, mc.serverBudget))
+	} else {
+		writeLine(ansiFgMuted, " Nota: Temp/MaxTok aplican en vivo. CTX ajusta el presupuesto local (no supera el -c real de llama-server).")
+	}
 
 	drawRow([]item{
 		{fmt.Sprintf(" Timeout sandbox: %ds ", a.cfg.SandboxTimeoutSec), ansiBgPanel, ""},
@@ -274,16 +299,18 @@ func (a *app) adjustSetting(action string) bool {
 		p.MaxTokens = min(8192, p.MaxTokens+256)
 		updateProfile()
 		a.logEvent("CFG_EDIT", fmt.Sprintf("perfil=%s max_tokens=%d", p.Name, p.MaxTokens))
+		slot := a.activeModelSlot()
+		eff := a.ctxForSlot(slot).effectiveBudget()
+		if p.MaxTokens > eff/2 {
+			a.addLog(msgWarn, fmt.Sprintf("MaxTok=%d ocupa >50%% del contexto efectivo (%d tok); GoLlama lo ajustará automáticamente si un prompt largo necesita más espacio.", p.MaxTokens, eff))
+		}
 		return true
 	case strings.HasPrefix(action, "cfg_ctx:"):
 		var n int
 		_, _ = fmt.Sscanf(strings.TrimPrefix(action, "cfg_ctx:"), "%d", &n)
 		if n >= 512 && n <= 1048576 {
 			slot := a.activeModelSlot()
-			mc := a.ctxForSlot(slot)
-			mc.budget = n
-			a.logEvent("CTX_UPDATE", fmt.Sprintf("slot=%s budget=%d", slot, n))
-			a.addLog(msgOK, fmt.Sprintf("Límite CTX de %s fijado en %d tok.", slot, n))
+			a.applyCtxBudgetCommand(slot, n)
 		}
 		return true
 	case action == "cfg_sbtime_down":
