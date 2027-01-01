@@ -2010,8 +2010,8 @@ func (a *app) startManualNoteSave(rawArg string) {
 				} else {
 					a.emitLog(msgOK, fmt.Sprintf("Memoria actualizada desde %s: %d importadas, %d actualizadas.", filepath.Base(resolved), imp, upd))
 				}
-			} else if a.truthStore != nil {
-				imp, upd, skip, err := a.truthStore.ImportFromText(resolved)
+			} else if a.truth != nil {
+				imp, upd, skip, err := a.truth.ImportFromText(resolved)
 				if err != nil {
 					a.emitLog(msgError, fmt.Sprintf("Error importando texto %s: %v", resolved, err))
 				} else {
