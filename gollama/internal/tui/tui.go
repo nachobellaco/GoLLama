@@ -3245,6 +3245,43 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			}
 		}
 
+	case panelThoughts:
+		entries := a.thoughtHistory
+		header := fmt.Sprintf("RAZONAMIENTO Y PENSAMIENTOS DEL MODELO (%d turnos/herramientas) — [rueda / PgUp-PgDn] · [Esc] volver", len(entries))
+		writeLine(ansiBold+ansiFgCyan, header)
+		if len(entries) == 0 {
+			writeLine(ansiFgMuted, "Todavía no hay pensamientos registrados en esta sesión. Envía una pregunta o usa herramientas.")
+		} else {
+			var wrapped []string
+			for idx := len(entries) - 1; idx >= 0; idx-- {
+				item := entries[idx]
+				wrapped = append(wrapped, fmt.Sprintf("--- TURNO #%d ---", idx+1))
+				for _, subLine := range strings.Split(item, "\n") {
+					wrapped = append(wrapped, wrapText(subLine, max(20, width-2))...)
+				}
+				wrapped = append(wrapped, "")
+			}
+			avail := max(1, height-2)
+			maxScroll := max(0, len(wrapped)-avail)
+			if a.panelScroll > maxScroll {
+				a.panelScroll = maxScroll
+			}
+			end := min(len(wrapped), a.panelScroll+avail)
+			start := a.panelScroll
+			for i := start; i < end; i++ {
+				line := wrapped[i]
+				col := ansiFgWhite
+				if strings.HasPrefix(line, "--- TURNO") {
+					col = ansiBold + ansiFgYellow
+				} else if strings.HasPrefix(line, "Herramienta:") {
+					col = ansiFgCyan
+				} else if strings.HasPrefix(line, "Prompt principal:") {
+					col = ansiFgMuted
+				}
+				writeLine(col, line)
+			}
+		}
+
 	case panelLog:
 		entries := a.evLog.Entries()
 		path := a.evLog.Path()
