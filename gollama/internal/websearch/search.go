@@ -58,9 +58,10 @@ var (
 	reComment    = regexp.MustCompile(`(?s)<!--.*?-->`)
 	reNavNoise   = regexp.MustCompile(`(?is)<(?:sup|div|table|nav|aside|footer|header)\b[^>]*class\s*=\s*["'][^"']*(?:reference|navbox|mw-jump|mw-editsection|toc|reflist|sidebar)[^"']*["'][^>]*>.*?</(?:sup|div|table|nav|aside|footer|header)>`)
 	reTitle      = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
-	reTags       = regexp.MustCompile(`(?s)<[^>]+>`)
-	reSpaces     = regexp.MustCompile(`[ \t]+`)
-	reHeadOrPre  = regexp.MustCompile(`(?is)(?:<h([1-6])\b[^>]*>(.*?)</h\1>|<pre\b([^>]*)>(.*?)</pre>)`)
+	reTags        = regexp.MustCompile(`(?s)<[^>]+>`)
+	reSpaces      = regexp.MustCompile(`\s+`)
+	reHorizSpaces = regexp.MustCompile(`[ \t]+`)
+	reHeadOrPre   = regexp.MustCompile(`(?is)(?:<h([1-6])\b[^>]*>(.*?)</h\1>|<pre\b([^>]*)>(.*?)</pre>)`)
 	reParagraph  = regexp.MustCompile(`(?is)<(?:p|div|section|article)\b[^>]*>`)
 	reBreak      = regexp.MustCompile(`(?is)<br\b[^>]*>`)
 	reList       = regexp.MustCompile(`(?is)<li\b[^>]*>`)
@@ -707,7 +708,7 @@ func isDisallowedIP(ip net.IP) bool {
 	return false
 }
 
-func cleanStructuredHTML(raw, rawURL string, maxChars int) (cleanText string, topics []string, examples []CodeExample) {
+func cleanStructuredHTML(raw, rawURL string, maxChars int) (textOut string, topics []string, examples []CodeExample) {
 	if maxChars <= 0 {
 		maxChars = 8000
 	}
@@ -780,7 +781,7 @@ func cleanStructuredHTML(raw, rawURL string, maxChars int) (cleanText string, to
 	lines := strings.Split(body, "\n")
 	var cleanedLines []string
 	for _, l := range lines {
-		trimmed := strings.TrimSpace(reSpaces.ReplaceAllString(l, " "))
+		trimmed := strings.TrimSpace(reHorizSpaces.ReplaceAllString(l, " "))
 		if trimmed != "" {
 			cleanedLines = append(cleanedLines, trimmed)
 		} else if len(cleanedLines) > 0 && cleanedLines[len(cleanedLines)-1] != "" {
