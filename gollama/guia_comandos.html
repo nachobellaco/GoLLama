@@ -1,0 +1,1008 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GoLlama TUI — Guía Interactiva de Comandos y Atajos</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card-bg: #111827;
+      --card-hover: #172033;
+      --border: #1e293b;
+      --border-focus: #38bdf8;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --cyan: #38bdf8;
+      --cyan-glow: rgba(56, 189, 248, 0.15);
+      --violet: #a855f7;
+      --amber: #fbbf24;
+      --emerald: #34d399;
+      --rose: #fb7185;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      padding-bottom: 80px;
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: var(--bg);
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #273549;
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #3b4e6b;
+    }
+
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(11, 15, 25, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 18px 24px;
+    }
+
+    .header-content {
+      max-width: 1200px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .badge-logo {
+      background: linear-gradient(135deg, #0284c7, #9333ea);
+      color: #fff;
+      font-weight: 800;
+      font-size: 13px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+      box-shadow: 0 0 15px rgba(2, 132, 199, 0.4);
+    }
+
+    h1 {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.5px;
+      color: #f8fafc;
+    }
+
+    .subtitle {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .stats-bar {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .stat-pill {
+      background: #1e293b;
+      padding: 3px 10px;
+      border-radius: 9999px;
+      border: 1px solid #334155;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .stat-pill strong {
+      color: var(--cyan);
+    }
+
+    /* Controls */
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .search-wrapper {
+      position: relative;
+      width: 100%;
+    }
+
+    .search-input {
+      width: 100%;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 12px 16px 12px 42px;
+      color: #f8fafc;
+      font-size: 14px;
+      font-family: inherit;
+      outline: none;
+      transition: all 0.15s ease;
+    }
+
+    .search-input:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 3px var(--cyan-glow);
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 14px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .filters-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .filter-btn {
+      background: #1e293b;
+      color: var(--text-muted);
+      border: 1px solid #334155;
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .filter-btn:hover {
+      background: #273549;
+      color: #fff;
+    }
+
+    .filter-btn.active {
+      background: var(--cyan);
+      color: #0b0f19;
+      border-color: var(--cyan);
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.3);
+    }
+
+    /* Container */
+    main {
+      max-width: 1200px;
+      margin: 28px auto 0;
+      padding: 0 24px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+      gap: 16px;
+    }
+
+    /* Card */
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: #334155;
+      background: var(--card-hover);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    }
+
+    .card-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .cmd-name {
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      word-break: break-word;
+    }
+
+    .cat-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      white-space: nowrap;
+    }
+
+    .cat-atajo { background: rgba(251, 191, 36, 0.15); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.3); }
+    .cat-memoria { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); }
+    .cat-verdad { background: rgba(168, 85, 247, 0.15); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.3); }
+    .cat-web { background: rgba(52, 211, 153, 0.15); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.3); }
+    .cat-sandbox { background: rgba(251, 113, 133, 0.15); color: #fb7185; border: 1px solid rgba(251, 113, 133, 0.3); }
+    .cat-modelos { background: rgba(96, 165, 250, 0.15); color: #60a5fa; border: 1px solid rgba(96, 165, 250, 0.3); }
+    .cat-sistema { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.3); }
+
+    .card-desc {
+      font-size: 13.5px;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+
+    .cmd-example {
+      background: #090d16;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .example-text {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: #7dd3fc;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .copy-btn {
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: var(--text-muted);
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 0.15s ease;
+      flex-shrink: 0;
+    }
+
+    .copy-btn:hover {
+      background: #334155;
+      color: #fff;
+    }
+
+    .copy-btn.copied {
+      background: #065f46;
+      border-color: #059669;
+      color: #34d399;
+    }
+
+    .notes {
+      font-size: 12px;
+      color: var(--text-muted);
+      border-top: 1px dashed #1e293b;
+      padding-top: 8px;
+    }
+    .notes code {
+      font-family: var(--mono);
+      color: #93c5fd;
+      background: #1e293b;
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+
+    /* Info banner */
+    .banner {
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.12), rgba(168, 85, 247, 0.12));
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin-bottom: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .banner-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: #38bdf8;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .banner-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      font-size: 13px;
+      color: #e2e8f0;
+    }
+
+    .banner-item {
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+    .banner-item strong {
+      color: #f1f5f9;
+      display: block;
+      margin-bottom: 2px;
+    }
+    .banner-item code {
+      font-family: var(--mono);
+      color: #38bdf8;
+    }
+
+    .empty-state {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 60px 20px;
+      color: var(--text-muted);
+      font-size: 15px;
+    }
+
+    @media (max-width: 768px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      .header-content {
+        gap: 12px;
+      }
+      h1 {
+        font-size: 18px;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="header-content">
+      <div class="title-row">
+        <div class="title-group">
+          <span class="badge-logo">GoLlama TUI</span>
+          <div>
+            <h1>Guía de Comandos y Atajos</h1>
+            <p class="subtitle">Referencia interactiva rápida · Modo Oscuro · Búsqueda instantánea y copia con un clic</p>
+          </div>
+        </div>
+        <div class="stats-bar">
+          <span class="stat-pill"><strong id="count-visible">0</strong> visibles</span>
+          <span class="stat-pill">Total: <strong>38</strong> comandos</span>
+          <span class="stat-pill">Atajos: <strong>F1–F10</strong></span>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="search-wrapper">
+          <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="text" id="searchInput" class="search-input" placeholder="Buscar por comando, tecla o descripción (ej: /guardar, lua, F4, web, verdad, auditar)..." autofocus>
+        </div>
+
+        <div class="filters-row" id="filterPills">
+          <button class="filter-btn active" data-category="all">Todos</button>
+          <button class="filter-btn" data-category="atajo">Atajos F1–F10</button>
+          <button class="filter-btn" data-category="memoria">Memoria &amp; Scripts</button>
+          <button class="filter-btn" data-category="verdad">Verdad SQLite</button>
+          <button class="filter-btn" data-category="web">Web &amp; Archivos</button>
+          <button class="filter-btn" data-category="sandbox">Sandbox &amp; Auditoría</button>
+          <button class="filter-btn" data-category="modelos">Modelos &amp; Contexto</button>
+          <button class="filter-btn" data-category="sistema">Sesiones &amp; Sistema</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+
+    <!-- Resumen de arquitectura y rutas del sistema -->
+    <section class="banner">
+      <div class="banner-title">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+        Rutas Clave del Entorno Local GoLlama
+      </div>
+      <div class="banner-grid">
+        <div class="banner-item">
+          <strong>Carpeta Segura (Sandbox)</strong>
+          <code>./sandbox/</code> — scripts ejecutables (.lua, .py, .go, .sh).
+        </div>
+        <div class="banner-item">
+          <strong>Memoria de Notas y Errores</strong>
+          <code>data/errors_memory.json</code> — lecciones confirmadas por el usuario.
+        </div>
+        <div class="banner-item">
+          <strong>Memoria de Verdad SQLite</strong>
+          <code>data/verdad/verdad_001.db</code> — volúmenes de 5 MB con rotación auto.
+        </div>
+        <div class="banner-item">
+          <strong>Sesiones y Exportaciones</strong>
+          <code>data/sessions/</code> y <code>data/exports/ultimo_chat.txt</code>.
+        </div>
+      </div>
+    </section>
+
+    <!-- Listado interactivo de comandos -->
+    <div class="grid" id="commandGrid">
+      <!-- Los comandos se renderizan aquí dinámicamente -->
+    </div>
+
+  </main>
+
+  <script>
+    const COMMANDS = [
+      // ATAJOS
+      {
+        cmd: "F1",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Cicla el perfil activo del sistema entre los tres modos de trabajo.",
+        example: "F1",
+        notes: "Alterna: charla (conversación y web) → programador (código M2) → agente (planes y herramientas)."
+      },
+      {
+        cmd: "F2",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Interruptor maestro de los 3 Modelos locales (General M1 + Código M2 + Embeddings).",
+        example: "F2",
+        notes: "Muestra estado de M1 (:8080), M2 (:8082) y nomic-embed (:8083)."
+      },
+      {
+        cmd: "F3",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Conmuta o configura las 4 herramientas automáticas (guardar_error, buscar_errores, buscar_web, leer_pagina).",
+        example: "F3",
+        notes: "Permite activar o desactivar herramientas individuales para ahorrar tokens de contexto."
+      },
+      {
+        cmd: "F4",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Abre el Explorador de Sandbox con diff interactivo, respaldo .bak, revisión y deshacer.",
+        example: "F4",
+        notes: "Inspecciona los scripts en ./sandbox/ y permite ejecutarlos o auditarlos con un clic."
+      },
+      {
+        cmd: "F5",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Abre el panel del Planificador del Agente para ver o crear tareas estructuradas.",
+        example: "F5",
+        notes: "Muestra las subtareas del plan, estado de avance y scripts asociados."
+      },
+      {
+        cmd: "F6",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Ejecuta el bucle automático de tareas del planificador con el modelo programador (M2).",
+        example: "F6",
+        notes: "Corre el bucle controlado (máx 5 intentos) con auditoría estricta de salida y pruebas."
+      },
+      {
+        cmd: "F7",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Abre el panel de Memoria de Notas y Errores guardados en disco.",
+        example: "F7",
+        notes: "Muestra las entradas de data/errors_memory.json y su contador de impactos."
+      },
+      {
+        cmd: "F8",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Abre el panel de Ayuda en vivo con el resumen rápido de sintaxis de GoLlama.",
+        example: "F8",
+        notes: "Equivalente al comando /ayuda en la barra de entrada."
+      },
+      {
+        cmd: "F9 / Ctrl+L",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Limpia la pantalla de conversación del chat sin perder el contexto acumulado.",
+        example: "F9",
+        notes: "Útil cuando la pantalla se llena de salidas largas de código o terminal."
+      },
+      {
+        cmd: "F10",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Cierra GoLlama TUI de forma limpia y segura guardando estado.",
+        example: "F10",
+        notes: "Equivalente a escribir /salir."
+      },
+      {
+        cmd: "Esc",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Cierra cualquier panel activo (Sandbox, Verdad, Memoria, Plan) o cancela la tarea en curso.",
+        example: "Esc",
+        notes: "Vuelve inmediatamente a la vista principal del chat."
+      },
+      {
+        cmd: "Ctrl+C",
+        cat: "atajo",
+        catLabel: "Atajo",
+        desc: "Cancela de inmediato la inferencia o respuesta del modelo local sin cerrar el programa.",
+        example: "Ctrl+C",
+        notes: "Si no hay inferencia activa, pulsa F10 o escribe /salir para cerrar."
+      },
+
+      // MEMORIA & SCRIPTS
+      {
+        cmd: "/guardar <nota>",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Guarda un hecho o nota del usuario en data/errors_memory.json pidiendo confirmación [S/N].",
+        example: "/guardar el puerto del frontend es 3000",
+        notes: "Evita que el modelo invente o confunda datos personales o del entorno."
+      },
+      {
+        cmd: "/guardar lua",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Crea y guarda la plantilla avanzada de Lua en sandbox/plantilla.lua y la registra en memoria.",
+        example: "/guardar lua",
+        notes: "Incluye pcall, xpcall con traceback, aserciones [OK]/[FAIL], metatablas y suite de pruebas."
+      },
+      {
+        cmd: "/guardar archivo <ruta>",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Lee un archivo completo de código o texto y lo guarda en memoria sin cortes de terminal.",
+        example: "/guardar archivo sandbox/test.lua",
+        notes: "Alias: /guardar file <ruta>. Soporta rutas relativas, absolutas o con ~."
+      },
+      {
+        cmd: "/guardar script <nombre>",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Busca un script directamente en la carpeta sandbox y lo guarda en memoria.",
+        example: "/guardar script test.py",
+        notes: "Detecta automáticamente el lenguaje y etiquetas (.lua, .py, .go, .sh, .js, .ts)."
+      },
+      {
+        cmd: "/guardar <archivo.ext>",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Detección automática de archivo si el argumento tiene extensión de código conocida.",
+        example: "/guardar sandbox/plantilla.lua",
+        notes: "Funciona con .lua, .py, .go, .sh, .js, .ts, .json, .txt, .md."
+      },
+      {
+        cmd: "/guardar importar <ruta.json>",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Importa masivamente un arreglo de entradas JSON directamente a data/errors_memory.json.",
+        example: "/guardar importar data/errors_memory.json",
+        notes: "Actualiza entradas existentes e inserta nuevas sin duplicar."
+      },
+      {
+        cmd: "/memoria",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Abre el panel interactivo de memoria de errores y hechos confirmados.",
+        example: "/memoria",
+        notes: "Atajo rápido: Tecla F7."
+      },
+      {
+        cmd: "/olvidar <id>",
+        cat: "memoria",
+        catLabel: "Memoria",
+        desc: "Elimina permanentemente una regla o nota de la memoria por su identificador.",
+        example: "/olvidar err-1735730000",
+        notes: "El ID se visualiza en el panel F7 o en data/errors_memory.json."
+      },
+
+      // VERDAD SQLITE
+      {
+        cmd: "/verdad",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Abre el panel de la Memoria de Verdad SQLite de 5 MB con filtros y estadísticas.",
+        example: "/verdad",
+        notes: "Distinguen entre lecciones [PROBADO] y [OPINIÓN MODELO]."
+      },
+      {
+        cmd: "/verdad volumenes",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Muestra el estado de almacenamiento de los volúmenes SQLite (verdad_001.db).",
+        example: "/verdad volumenes",
+        notes: "Al alcanzar 5 MB rota automáticamente a verdad_002.db sin perder datos."
+      },
+      {
+        cmd: "/verdad buscar <término>",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Busca registros en la Verdad por coincidencia de palabras clave o etiquetas.",
+        example: "/verdad buscar sqlite",
+        notes: "Ordena priorizando lecciones probadas en sandbox con votos positivos."
+      },
+      {
+        cmd: "/verdad rol <rol>",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Filtra las lecciones según el rol que las creó o utiliza.",
+        example: "/verdad rol programador",
+        notes: "Roles válidos: charla | programador | agente."
+      },
+      {
+        cmd: "/verdad tipo <tipo>",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Filtra registros por categoría de aprendizaje.",
+        example: "/verdad tipo exito",
+        notes: "Tipos: exito | fallo | fallo_oculto | nota."
+      },
+      {
+        cmd: "/verdad nuevo <título> | <detalle>",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Registra manualmente un hecho en Verdad con detector de duplicados y contradicciones.",
+        example: "/verdad nuevo Lua pcall | pcall retorna status, resultado",
+        notes: "Si detecta similaridad, pregunta: [1 Reemplazar] [2 Actualizar] [3 Guardar ambas]."
+      },
+      {
+        cmd: "/verdad exportar",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Exporta toda la Verdad a un archivo legible de texto plano (.txt).",
+        example: "/verdad exportar",
+        notes: "Genera archivo en data/exports/ y copia la ruta rápida a ultima_verdad.txt."
+      },
+      {
+        cmd: "/verdad importar [ruta]",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Importa registros desde un archivo de texto exportado hacia la Verdad SQLite.",
+        example: "/verdad importar data/exports/ultima_verdad.txt",
+        notes: "Detecta registros previamente existentes y actualiza su contenido."
+      },
+
+      // WEB & ARCHIVOS
+      {
+        cmd: "/buscar <consulta>",
+        cat: "web",
+        catLabel: "Web",
+        desc: "Busca en la web mediante el motor configurado y enumera las 5 mejores fuentes.",
+        example: "/buscar rimworld wiki colony sim",
+        notes: "Cada enlace queda numerado (1 a 5) listo para ser consultado con /web <#>."
+      },
+      {
+        cmd: "/web <número> [pregunta]",
+        cat: "web",
+        catLabel: "Web",
+        desc: "Abre el enlace posicional (#1–#5) de la última búsqueda y responde sobre él.",
+        example: "/web 2 hazme un resumen en 3 parrafos",
+        notes: "Descarga la página, limpia el HTML y consulta con contexto aislado."
+      },
+      {
+        cmd: "/web <url> [pregunta]",
+        cat: "web",
+        catLabel: "Web",
+        desc: "Descarga cualquier URL directa, extrae el texto limpio y responde tu indicación.",
+        example: "/web https://es.wikipedia.org/wiki/Lua_(lenguaje_de_programaci%C3%B3n) resume la sintaxis",
+        notes: "Elimina scripts, CSS, publicidad y cabeceras innecesarias."
+      },
+      {
+        cmd: "/archivo <ruta> [instrucción]",
+        cat: "web",
+        catLabel: "Archivos",
+        desc: "Lee un archivo local de texto o código y le pide al modelo analizarlo o procesarlo.",
+        example: "/archivo ./sandbox/test.lua explica como funciona el assert",
+        notes: "Alias: /leer, /file. Si no indicas instrucción, genera un resumen conciso."
+      },
+      {
+        cmd: "/resumir <ruta>",
+        cat: "web",
+        catLabel: "Archivos",
+        desc: "Acceso directo para resumir rápidamente un archivo local en español.",
+        example: "/resumir ./data/events.log",
+        notes: "Alias: /resume."
+      },
+
+      // SANDBOX & AUDITORÍA
+      {
+        cmd: "/sandbox <ruta|on|off>",
+        cat: "sandbox",
+        catLabel: "Sandbox",
+        desc: "Configura la carpeta segura de ejecución o activa/desactiva la jaula.",
+        example: "/sandbox ./sandbox",
+        notes: "Impide que los scripts del modelo modifiquen archivos fuera de esta carpeta."
+      },
+      {
+        cmd: "/sandbox ver",
+        cat: "sandbox",
+        catLabel: "Sandbox",
+        desc: "Abre el panel explorador de sandbox para ver scripts, revisiones, diffs y .bak.",
+        example: "/sandbox ver",
+        notes: "Atajo rápido: Tecla F4."
+      },
+      {
+        cmd: "/auditar <script>",
+        cat: "sandbox",
+        catLabel: "Auditoría",
+        desc: "Ejecuta un script y aplica auditoría estricta buscando aserciones [OK], [FAIL] y fallos ocultos.",
+        example: "/auditar test.lua",
+        notes: "Reconoce pytest, unittest, go test, TAP/Node y marcadores estándar."
+      },
+      {
+        cmd: "/plan <objetivo>",
+        cat: "sandbox",
+        catLabel: "Planes",
+        desc: "Genera un plan de acción estructurado con tareas secuenciales en perfil Agente.",
+        example: "/plan crear test.lua que valide datos con pcall y aserciones",
+        notes: "Atajo: F5 para ver el plan, F6 para ejecutarlo."
+      },
+      {
+        cmd: "/plan exhaustivo <objetivo>",
+        cat: "sandbox",
+        catLabel: "Planes",
+        desc: "Crea un plan estricto que exige pruebas unitarias y verificación sandbox obligatoria.",
+        example: "/plan exhaustivo crear servidor http con pruebas",
+        notes: "No da por buena ninguna tarea hasta que la auditoría reporte 0 fallos."
+      },
+
+      // MODELOS & CONTEXTO
+      {
+        cmd: "/modelos",
+        cat: "modelos",
+        catLabel: "Modelos",
+        desc: "Muestra el estado de conexión de los 3 modelos (M1 General, M2 Código, Embed).",
+        example: "/modelos",
+        notes: "Atajo rápido: Tecla F2."
+      },
+      {
+        cmd: "/modelos 3 on|off",
+        cat: "modelos",
+        catLabel: "Modelos",
+        desc: "Interruptor maestro: activa o apaga los 3 modelos simultáneamente.",
+        example: "/modelos 3 on",
+        notes: "Si M2 se apaga, las tareas de código se delegan automáticamente a M1."
+      },
+      {
+        cmd: "/modelos on|off",
+        cat: "modelos",
+        catLabel: "Modelos",
+        desc: "Conmuta únicamente el Modelo 2 secundario de código (http://127.0.0.1:8082).",
+        example: "/modelos on",
+        notes: "Ideal para ahorrar memoria VRAM si solo estás conversando."
+      },
+      {
+        cmd: "/modelos embed on|off",
+        cat: "modelos",
+        catLabel: "Modelos",
+        desc: "Conmuta el servidor de embeddings de búsqueda semántica (:8083).",
+        example: "/modelos embed on",
+        notes: "El modelo de embeddings no consume ventana de contexto del chat."
+      },
+      {
+        cmd: "/compactar",
+        cat: "modelos",
+        catLabel: "Contexto",
+        desc: "Resume turnos de chat antiguos para liberar tokens de contexto sin perder el hilo.",
+        example: "/compactar",
+        notes: "Permite seguir chateando indefinidamente sin agotar los 4096 tokens de ventana."
+      },
+      {
+        cmd: "/perfil <modo>",
+        cat: "modelos",
+        catLabel: "Perfiles",
+        desc: "Cambia el perfil activo del modelo y sus parámetros de temperatura y herramientas.",
+        example: "/perfil agente",
+        notes: "Opciones: charla | programador | agente."
+      },
+
+      // SESIONES & SISTEMA
+      {
+        cmd: "/sesiones",
+        cat: "sistema",
+        catLabel: "Sesiones",
+        desc: "Abre el panel de sesiones guardadas en data/sessions/.",
+        example: "/sesiones",
+        notes: "Permite reanudar conversaciones anteriores con su contexto intacto."
+      },
+      {
+        cmd: "/sesiones guardar",
+        cat: "sistema",
+        catLabel: "Sesiones",
+        desc: "Guarda la conversación actual en disco con un identificador de fecha.",
+        example: "/sesiones guardar",
+        notes: "Alias: /guardar sesion."
+      },
+      {
+        cmd: "/exportar",
+        cat: "sistema",
+        catLabel: "Sistema",
+        desc: "Exporta la conversación completa y el log a data/exports/chat-FECHA.txt y lo copia.",
+        example: "/exportar",
+        notes: "Alias: /export, /guardar_chat. Copia automáticamente al portapapeles."
+      },
+      {
+        cmd: "/log [limpiar]",
+        cat: "sistema",
+        catLabel: "Sistema",
+        desc: "Abre el panel de eventos en vivo o limpia el archivo data/events.log.",
+        example: "/log",
+        notes: "Registra cada inferencia, tok/s, uso de herramientas y llamadas de red."
+      },
+      {
+        cmd: "/recargar",
+        cat: "sistema",
+        catLabel: "Sistema",
+        desc: "Recarga el archivo de configuración .env en caliente sin reiniciar GoLlama.",
+        example: "/recargar",
+        notes: "Actualiza URLs de puertos, límites de contexto y claves de API."
+      },
+      {
+        cmd: "/reset",
+        cat: "sistema",
+        catLabel: "Sistema",
+        desc: "Reinicia la vista del chat y restablece los contadores de contexto de M1 y M2 a cero.",
+        example: "/reset",
+        notes: "Alias: /restablecer."
+      },
+      {
+        cmd: "/salir",
+        cat: "sistema",
+        catLabel: "Sistema",
+        desc: "Cierra la aplicación GoLlama TUI de forma limpia.",
+        example: "/salir",
+        notes: "Atajo rápido: Tecla F10."
+      }
+    ];
+
+    let currentCategory = 'all';
+    let searchQuery = '';
+
+    const grid = document.getElementById('commandGrid');
+    const searchInput = document.getElementById('searchInput');
+    const filterPills = document.getElementById('filterPills');
+    const countVisible = document.getElementById('countVisible') || document.getElementById('count-visible');
+
+    function render() {
+      grid.innerHTML = '';
+      const q = searchQuery.toLowerCase().trim();
+
+      const filtered = COMMANDS.filter(item => {
+        const matchesCat = (currentCategory === 'all' || item.cat === currentCategory);
+        if (!matchesCat) return false;
+        if (!q) return true;
+        return (
+          item.cmd.toLowerCase().includes(q) ||
+          item.desc.toLowerCase().includes(q) ||
+          item.example.toLowerCase().includes(q) ||
+          (item.notes && item.notes.toLowerCase().includes(q))
+        );
+      });
+
+      if (countVisible) {
+        countVisible.textContent = filtered.length;
+      }
+
+      if (filtered.length === 0) {
+        grid.innerHTML = `
+          <div class="empty-state">
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#475569" stroke-width="1.5" style="margin-bottom: 12px;">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <p>No se encontraron comandos que coincidan con "<strong>${escapeHtml(searchQuery)}</strong>".</p>
+          </div>
+        `;
+        return;
+      }
+
+      filtered.forEach(item => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <div class="card-top">
+            <div class="cmd-name">${escapeHtml(item.cmd)}</div>
+            <span class="cat-tag cat-${item.cat}">${item.catLabel}</span>
+          </div>
+          <div class="card-desc">${escapeHtml(item.desc)}</div>
+          <div class="cmd-example">
+            <span class="example-text">${escapeHtml(item.example)}</span>
+            <button class="copy-btn" onclick="copyText('${escapeJs(item.example)}', this)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+              Copiar
+            </button>
+          </div>
+          ${item.notes ? `<div class="notes">${item.notes}</div>` : ''}
+        `;
+        grid.appendChild(card);
+      });
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function escapeJs(str) {
+      return str.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    }
+
+    window.copyText = function(text, btn) {
+      navigator.clipboard.writeText(text).then(() => {
+        const orig = btn.innerHTML;
+        btn.classList.add('copied');
+        btn.innerHTML = `
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+          ¡Copiado!
+        `;
+        setTimeout(() => {
+          btn.classList.remove('copied');
+          btn.innerHTML = orig;
+        }, 1500);
+      });
+    };
+
+    searchInput.addEventListener('input', (e) => {
+      searchQuery = e.target.value;
+      render();
+    });
+
+    filterPills.addEventListener('click', (e) => {
+      const btn = e.target.closest('.filter-btn');
+      if (!btn) return;
+      filterPills.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentCategory = btn.dataset.category;
+      render();
+    });
+
+    // Render inicial
+    render();
+  </script>
+</body>
+</html>
