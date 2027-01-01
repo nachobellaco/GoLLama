@@ -33,22 +33,38 @@ type Result struct {
 	Snippet string `json:"snippet"`
 }
 
-// PageContent contiene el texto limpio extraído de una página web específica.
+// CodeExample representa un bloque de código o ejemplo extraído con su sección y lenguaje.
+type CodeExample struct {
+	Index   int    `json:"indice"`
+	Section string `json:"seccion"`
+	Code    string `json:"codigo"`
+	Lang    string `json:"lenguaje"`
+}
+
+// PageContent contiene el texto estructurado, temas y catálogo de ejemplos de una página web.
 type PageContent struct {
-	URL   string `json:"url"`
-	Title string `json:"title"`
-	Text  string `json:"text"`
+	URL      string        `json:"url"`
+	Title    string        `json:"title"`
+	Text     string        `json:"text"`
+	Topics   []string      `json:"temas"`
+	Examples []CodeExample `json:"ejemplos"`
 }
 
 var (
-	reScript   = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
-	reStyle    = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
-	reNoScript = regexp.MustCompile(`(?is)<noscript\b[^>]*>.*?</noscript>`)
-	reSvg      = regexp.MustCompile(`(?is)<svg\b[^>]*>.*?</svg>`)
-	reComment  = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reTitle    = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
-	reTags     = regexp.MustCompile(`(?s)<[^>]+>`)
-	reSpaces   = regexp.MustCompile(`\s+`)
+	reScript     = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
+	reStyle      = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
+	reNoScript   = regexp.MustCompile(`(?is)<noscript\b[^>]*>.*?</noscript>`)
+	reSvg        = regexp.MustCompile(`(?is)<svg\b[^>]*>.*?</svg>`)
+	reComment    = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reNavNoise   = regexp.MustCompile(`(?is)<(?:sup|div|table|nav|aside|footer|header)\b[^>]*class\s*=\s*["'][^"']*(?:reference|navbox|mw-jump|mw-editsection|toc|reflist|sidebar)[^"']*["'][^>]*>.*?</(?:sup|div|table|nav|aside|footer|header)>`)
+	reTitle      = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
+	reTags       = regexp.MustCompile(`(?s)<[^>]+>`)
+	reSpaces     = regexp.MustCompile(`[ \t]+`)
+	reHeadOrPre  = regexp.MustCompile(`(?is)(?:<h([1-6])\b[^>]*>(.*?)</h\1>|<pre\b([^>]*)>(.*?)</pre>)`)
+	reParagraph  = regexp.MustCompile(`(?is)<(?:p|div|section|article)\b[^>]*>`)
+	reBreak      = regexp.MustCompile(`(?is)<br\b[^>]*>`)
+	reList       = regexp.MustCompile(`(?is)<li\b[^>]*>`)
+	reBlockquote = regexp.MustCompile(`(?is)<blockquote\b[^>]*>`)
 
 	reAnchorTag   = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
 	reAttrHref    = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')`)
@@ -391,8 +407,8 @@ func FetchURL(ctx context.Context, rawURL string, maxChars int) (PageContent, er
 	if !strings.Contains(rawURL, "://") {
 		rawURL = "https://" + rawURL
 	}
-	if maxChars <= 0 || maxChars > 12000 {
-		maxChars = defaultMaxChars
+	if maxChars <= 0 || maxChars > 16000 {
+		maxChars = 8000
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
@@ -457,22 +473,25 @@ func FetchURL(ctx context.Context, rawURL string, maxChars int) (PageContent, er
 		title = cleanText(tm[1])
 	}
 
-	text := raw
+	var text string
+	var topics []string
+	var examples []CodeExample
 	if strings.Contains(contentType, "html") || strings.Contains(strings.ToLower(raw[:min(len(raw), 512)]), "<html") || strings.Contains(strings.ToLower(raw[:min(len(raw), 512)]), "<body") {
-		text = cleanHTML(raw)
+		text, topics, examples = cleanStructuredHTML(raw, rawURL, maxChars)
 	} else {
 		text = strings.TrimSpace(reSpaces.ReplaceAllString(raw, " "))
-	}
-
-	if len([]rune(text)) > maxChars {
-		runes := []rune(text)
-		text = string(runes[:maxChars]) + "…"
+		if len([]rune(text)) > maxChars {
+			runes := []rune(text)
+			text = string(runes[:maxChars]) + "…"
+		}
 	}
 
 	return PageContent{
-		URL:   resp.Request.URL.String(),
-		Title: title,
-		Text:  text,
+		URL:      resp.Request.URL.String(),
+		Title:    title,
+		Text:     text,
+		Topics:   topics,
+		Examples: examples,
 	}, nil
 }
 
@@ -547,18 +566,13 @@ func tryMediaWikiAPI(ctx context.Context, client *http.Client, originalURL strin
 		return PageContent{}, false
 	}
 
-	text := cleanHTML(payload.Parse.Text)
-	if text == "" {
-		return PageContent{}, false
-	}
-	if len([]rune(text)) > maxChars {
-		runes := []rune(text)
-		text = string(runes[:maxChars]) + "…"
-	}
+	text, topics, examples := cleanStructuredHTML(payload.Parse.Text, originalURL, maxChars)
 	return PageContent{
-		URL:   originalURL,
-		Title: strings.TrimSpace(payload.Parse.Title),
-		Text:  text,
+		URL:      originalURL,
+		Title:    strings.TrimSpace(payload.Parse.Title),
+		Text:     text,
+		Topics:   topics,
+		Examples: examples,
 	}, true
 }
 
@@ -579,16 +593,37 @@ func FormatResultsForPrompt(query string, results []Result) string {
 	return b.String()
 }
 
-// FormatPageForPrompt formatea el texto extraído de una URL para el modelo.
+// FormatPageForPrompt formatea el texto extraído de una URL con índice de temas y catálogo de ejemplos.
 func FormatPageForPrompt(page PageContent) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Contenido extraído de %s", page.URL)
+	fmt.Fprintf(&b, "=== FUENTE FIABLE DE CONOCIMIENTO ===\nURL: %s", page.URL)
 	if page.Title != "" {
-		fmt.Fprintf(&b, " (%s)", page.Title)
+		fmt.Fprintf(&b, "\nTítulo: %s", page.Title)
 	}
-	b.WriteString(":\n\n")
+	b.WriteString("\n\n")
+
+	if len(page.Topics) > 0 {
+		b.WriteString("--- TEMAS Y SECCIONES ABORDADAS EN ESTA FUENTE ---\n")
+		for i, t := range page.Topics {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, t)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(page.Examples) > 0 {
+		b.WriteString("--- CATÁLOGO DE EJEMPLOS DE CÓDIGO EXTRAÍDOS ---\n")
+		for _, ex := range page.Examples {
+			fmt.Fprintf(&b, "[Ejemplo %d] Sección: %s (lenguaje: %s)\n```%s\n%s\n```\n\n", ex.Index, ex.Section, ex.Lang, ex.Lang, ex.Code)
+		}
+	}
+
+	b.WriteString("--- CONTENIDO ESTRUCTURADO ---\n")
 	b.WriteString(page.Text)
-	b.WriteString("\n\nResponde basándote en el contenido anterior sin inventar información que no aparezca.")
+	b.WriteString("\n\nINSTRUCCIONES PARA RESPONDER CON EXACTITUD:")
+	b.WriteString("\n1. Si el usuario pregunta qué temas aborda la página, enumera de forma ordenada los temas listados arriba.")
+	b.WriteString("\n2. Si el usuario pide citar los ejemplos encontrados en cada tema, reproduce con fidelidad los bloques de código exactos indicando su número de ejemplo y sección.")
+	b.WriteString("\n3. Si el usuario indica guardar un ejemplo, sugiérele el comando para guardarlo citando esta URL de procedencia (ej: /web guardar <#ejemplo> o /guardar archivo sandbox/<nombre>).")
+	b.WriteString("\n4. Basa todas tus explicaciones estrictamente en esta fuente fiable.")
 	return b.String()
 }
 
@@ -672,15 +707,158 @@ func isDisallowedIP(ip net.IP) bool {
 	return false
 }
 
-func cleanHTML(raw string) string {
+func cleanStructuredHTML(raw, rawURL string, maxChars int) (cleanText string, topics []string, examples []CodeExample) {
+	if maxChars <= 0 {
+		maxChars = 8000
+	}
 	s := reComment.ReplaceAllString(raw, " ")
 	s = reScript.ReplaceAllString(s, " ")
 	s = reStyle.ReplaceAllString(s, " ")
 	s = reNoScript.ReplaceAllString(s, " ")
 	s = reSvg.ReplaceAllString(s, " ")
-	s = reTags.ReplaceAllString(s, " ")
-	s = html.UnescapeString(s)
-	return strings.TrimSpace(reSpaces.ReplaceAllString(s, " "))
+	s = reNavNoise.ReplaceAllString(s, " ")
+
+	currentSection := "Introducción y visión general"
+	var codePlaceholders []string
+	var outParts []string
+	lastIdx := 0
+
+	matches := reHeadOrPre.FindAllStringSubmatchIndex(s, -1)
+	for _, loc := range matches {
+		outParts = append(outParts, s[lastIdx:loc[0]])
+
+		// Heading <h[1-6]>
+		if loc[2] != -1 && loc[4] != -1 {
+			titleHTML := s[loc[4]:loc[5]]
+			title := strings.TrimSpace(cleanText(titleHTML))
+			if title != "" && !isGenericSection(title) {
+				currentSection = title
+				found := false
+				for _, t := range topics {
+					if strings.EqualFold(t, title) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					topics = append(topics, title)
+				}
+				outParts = append(outParts, fmt.Sprintf("\n\n## %s\n", title))
+			}
+		} else if loc[6] != -1 && loc[8] != -1 {
+			// Pre code block
+			attrs := s[loc[6]:loc[7]]
+			codeHTML := s[loc[8]:loc[9]]
+			cleanCode := html.UnescapeString(reTags.ReplaceAllString(codeHTML, ""))
+			cleanCode = strings.TrimSpace(cleanCode)
+			if len(cleanCode) >= 5 {
+				lang := detectLanguage(cleanCode, attrs, rawURL)
+				exIndex := len(examples) + 1
+				examples = append(examples, CodeExample{
+					Index:   exIndex,
+					Section: currentSection,
+					Code:    cleanCode,
+					Lang:    lang,
+				})
+				placeholder := fmt.Sprintf("___GOLLAMA_CODE_EX_%d___", exIndex)
+				outParts = append(outParts, fmt.Sprintf("\n\n%s\n\n", placeholder))
+				codePlaceholders = append(codePlaceholders, fmt.Sprintf("\n```%s\n%s\n```\n", lang, cleanCode))
+			}
+		}
+		lastIdx = loc[1]
+	}
+	outParts = append(outParts, s[lastIdx:])
+	body := strings.Join(outParts, "")
+
+	body = reParagraph.ReplaceAllString(body, "\n\n")
+	body = reBreak.ReplaceAllString(body, "\n")
+	body = reList.ReplaceAllString(body, "\n• ")
+	body = reBlockquote.ReplaceAllString(body, "\n> ")
+	body = reTags.ReplaceAllString(body, " ")
+	body = html.UnescapeString(body)
+
+	lines := strings.Split(body, "\n")
+	var cleanedLines []string
+	for _, l := range lines {
+		trimmed := strings.TrimSpace(reSpaces.ReplaceAllString(l, " "))
+		if trimmed != "" {
+			cleanedLines = append(cleanedLines, trimmed)
+		} else if len(cleanedLines) > 0 && cleanedLines[len(cleanedLines)-1] != "" {
+			cleanedLines = append(cleanedLines, "")
+		}
+	}
+	finalBody := strings.Join(cleanedLines, "\n")
+
+	for i, ph := range codePlaceholders {
+		token := fmt.Sprintf("___GOLLAMA_CODE_EX_%d___", i+1)
+		finalBody = strings.Replace(finalBody, token, ph, 1)
+	}
+
+	if len([]rune(finalBody)) > maxChars {
+		runes := []rune(finalBody)
+		finalBody = string(runes[:maxChars]) + "…"
+	}
+
+	return finalBody, topics, examples
+}
+
+func detectLanguage(code, hint, pageURL string) string {
+	hint = strings.ToLower(hint)
+	pageURL = strings.ToLower(pageURL)
+	for _, l := range []string{"python", "py", "lua", "golang", "go", "javascript", "js", "typescript", "ts", "bash", "sh", "sql", "rust", "c", "cpp"} {
+		if strings.Contains(hint, l) {
+			switch l {
+			case "py":
+				return "python"
+			case "golang":
+				return "go"
+			case "js":
+				return "javascript"
+			case "ts":
+				return "typescript"
+			case "sh":
+				return "bash"
+			default:
+				return l
+			}
+		}
+	}
+	for _, l := range []string{"python", "lua", "golang", "go", "rust", "javascript", "typescript"} {
+		if strings.Contains(pageURL, "/"+l) || strings.Contains(pageURL, "_("+l) {
+			if l == "golang" {
+				return "go"
+			}
+			return l
+		}
+	}
+	if strings.Contains(code, "def ") || strings.Contains(code, "import ") || strings.Contains(code, "print(") || strings.Contains(code, "__init__") {
+		return "python"
+	}
+	if strings.Contains(code, "local ") || strings.Contains(code, "function(") || strings.Contains(code, "pcall(") || strings.Contains(code, "then\n") {
+		return "lua"
+	}
+	if strings.Contains(code, "package ") || strings.Contains(code, "func ") || strings.Contains(code, "fmt.Print") {
+		return "go"
+	}
+	if strings.Contains(code, "const ") || strings.Contains(code, "let ") || strings.Contains(code, "console.log") {
+		return "javascript"
+	}
+	return "txt"
+}
+
+func isGenericSection(title string) bool {
+	lower := strings.ToLower(title)
+	for _, g := range []string{"referencias", "enlaces externos", "véase también", "bibliografía", "notas", "editar", "navigation", "contents"} {
+		if lower == g || strings.HasPrefix(lower, g) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanHTML(raw string) string {
+	text, _, _ := cleanStructuredHTML(raw, "", 8000)
+	return text
 }
 
 func cleanText(raw string) string {

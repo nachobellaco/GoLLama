@@ -138,6 +138,7 @@ const (
 	evRefreshTruth
 	evSetHistory
 	evSetSearchResults
+	evSetWebPage
 	evSetCtxBudget
 	evSetCtxUsed
 	evAddTokens
@@ -160,6 +161,7 @@ type uiEvent struct {
 	status      string
 	history       []llama.Message
 	searchResults []websearch.Result
+	webPage       *websearch.PageContent
 	tokens        int
 	modelSlot string
 	health    *portHealth
@@ -292,6 +294,7 @@ type app struct {
 	truthInputMode     string
 	health             portHealth
 	lastSearchResults  []websearch.Result
+	lastWebPage        *websearch.PageContent
 	lastThought        string
 	thoughtHistory     []string
 	evLog              *eventLogger
@@ -570,6 +573,8 @@ func (a *app) handleUIEvent(ev uiEvent) {
 		a.history = ev.history
 	case evSetSearchResults:
 		a.lastSearchResults = append([]websearch.Result(nil), ev.searchResults...)
+	case evSetWebPage:
+		a.lastWebPage = ev.webPage
 	case evSetCtxBudget:
 		if ev.tokens > 0 {
 			slot := ev.modelSlot
@@ -2124,6 +2129,157 @@ func (a *app) startManualNoteSave(rawArg string) {
 	}()
 }
 
+func langToExt(lang string) string {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "python", "py":
+		return ".py"
+	case "lua":
+		return ".lua"
+	case "go", "golang":
+		return ".go"
+	case "javascript", "js":
+		return ".js"
+	case "typescript", "ts":
+		return ".ts"
+	case "bash", "sh":
+		return ".sh"
+	case "sql":
+		return ".sql"
+	case "rust", "rs":
+		return ".rs"
+	case "c":
+		return ".c"
+	case "cpp", "c++":
+		return ".cpp"
+	default:
+		return ".txt"
+	}
+}
+
+func commentPrefixForExt(ext string) string {
+	switch ext {
+	case ".py", ".sh":
+		return "# "
+	case ".lua", ".sql":
+		return "-- "
+	case ".go", ".js", ".ts", ".rs", ".c", ".cpp":
+		return "// "
+	default:
+		return "# "
+	}
+}
+
+func sanitizeSlug(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else if r == ' ' || r == '-' || r == '_' {
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "_") {
+				b.WriteByte('_')
+			}
+		}
+		if b.Len() >= 28 {
+			break
+		}
+	}
+	res := strings.Trim(b.String(), "_")
+	if res == "" {
+		return "web"
+	}
+	return res
+}
+
+func (a *app) saveWebExample(ctx context.Context, page websearch.PageContent, ex websearch.CodeExample, customName string) {
+	ext := langToExt(ex.Lang)
+	fileName := strings.TrimSpace(customName)
+	if fileName == "" {
+		fileName = fmt.Sprintf("web_ej%d_%s%s", ex.Index, sanitizeSlug(ex.Section), ext)
+	} else {
+		fileName = filepath.Base(fileName)
+		if filepath.Ext(fileName) == "" {
+			fileName += ext
+		}
+	}
+
+	targetFile := filepath.Join(a.cfg.SandboxDir, fileName)
+	cmt := commentPrefixForExt(filepath.Ext(fileName))
+	fileContent := fmt.Sprintf("%sFuente fiable: %s\n%sSección: %s (Ejemplo #%d)\n\n%s\n",
+		cmt, page.URL, cmt, ex.Section, ex.Index, ex.Code)
+
+	preview := fmt.Sprintf("Guardar ejemplo #%d en sandbox y memoria fiable:\nOrigen: %s\nSección: %s (%s)\nArchivo: %s\n\nCódigo:\n%s",
+		ex.Index, page.URL, ex.Section, ex.Lang, targetFile, previewSnippet(ex.Code, 280))
+
+	ok := a.askConfirm(ctx, fmt.Sprintf("Guardar Ejemplo #%d de la web", ex.Index), preview, "S: Guardar", "N: Cancelar")
+	if !ok {
+		a.emitLog(msgSystem, "Guardado de ejemplo web cancelado.")
+		return
+	}
+
+	_ = os.MkdirAll(a.cfg.SandboxDir, 0o755)
+	if err := os.WriteFile(targetFile, []byte(fileContent), 0o644); err != nil {
+		a.emitLog(msgError, fmt.Sprintf("No se pudo escribir %s: %v", targetFile, err))
+		return
+	}
+
+	title := fmt.Sprintf("Ejemplo #%d (%s) — Fuente: %s", ex.Index, ex.Section, page.URL)
+	memSolution := fmt.Sprintf("Fuente fiable: %s\nSección: %s\nArchivo sandbox: %s\n\n```%s\n%s\n```",
+		page.URL, ex.Section, fileName, ex.Lang, ex.Code)
+	tags := []string{ex.Lang, "web", "ejemplo", "fuente_fiable", fileName}
+
+	saved, err := a.mem.Save(ex.Lang, title, memSolution, tags)
+	if err != nil {
+		a.emitLog(msgWarn, fmt.Sprintf("Archivo guardado en %s, pero falló memoria: %v", targetFile, err))
+		return
+	}
+
+	a.logEvent("WEB_SAVE", fmt.Sprintf("ej=%d url=%s file=%s id=%s", ex.Index, page.URL, targetFile, saved.ID))
+	a.logEvent("MEMORY_SAVE", fmt.Sprintf("web_example id=%s file=%s", saved.ID, fileName))
+	a.emitLog(msgOK, fmt.Sprintf("Ejemplo #%d guardado en %s y en memoria fiable (%s) citando %s.",
+		ex.Index, targetFile, saved.ID, page.URL))
+}
+
+func formatActiveWebReference(page websearch.PageContent) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\n[REFERENCIA ACTIVA DE LA PÁGINA CARGADA: %s", page.URL)
+	if page.Title != "" {
+		fmt.Fprintf(&b, " (%s)", page.Title)
+	}
+	b.WriteString("]\n")
+	if len(page.Topics) > 0 {
+		b.WriteString("Temas/Secciones exactas:\n")
+		for i, t := range page.Topics {
+			fmt.Fprintf(&b, "  %d. %s\n", i+1, t)
+		}
+	}
+	if len(page.Examples) > 0 {
+		b.WriteString("Ejemplos de código exactos encontrados:\n")
+		for _, ex := range page.Examples {
+			fmt.Fprintf(&b, "  [Ejemplo %d] Sección: %s (%s)\n```%s\n%s\n```\n", ex.Index, ex.Section, ex.Lang, ex.Lang, ex.Code)
+		}
+		b.WriteString("Nota: Si el usuario pide guardar alguno, indícale el comando exacto: /web guardar <número> [nombre_archivo]")
+	}
+	return b.String()
+}
+
+func hasWebFollowUpIntent(prompt string) bool {
+	lower := strings.ToLower(strings.TrimSpace(prompt))
+	if lower == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"tema", "secciones", "seccion", "sección", "apartado",
+		"ejemplo", "codigo", "código", "cita", "citar",
+		"aborda", "enumera", "lista", "guarda", "guardar",
+		"pagina", "página", "articulo", "artículo", "wikipedia", "web", "fuente", "enlace",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) checkPortsAsync() {
 	go func() {
 		ping := func(c *llama.Client) string {
@@ -2210,6 +2366,11 @@ func (a *app) startChatTurn(prompt string) {
 	cfgSnapshot := cloneConfig(a.cfg)
 	historySnap := append([]llama.Message(nil), a.history...)
 	searchSnap := append([]websearch.Result(nil), a.lastSearchResults...)
+	var webSnap *websearch.PageContent
+	if a.lastWebPage != nil {
+		cp := *a.lastWebPage
+		webSnap = &cp
+	}
 
 	go func() {
 		defer cancel()
@@ -2252,11 +2413,93 @@ func (a *app) startChatTurn(prompt string) {
 
 		case prompt == "/web" || strings.HasPrefix(prompt, "/web "):
 			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web"))
+
+			// Subcomando: /web temas
+			if rest == "temas" || rest == "topics" || rest == "secciones" {
+				if webSnap == nil {
+					a.emitLog(msgWarn, "No hay ninguna página web cargada aún. Carga una primero con: /web <url> o /web <#>")
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				if len(webSnap.Topics) == 0 {
+					a.emitLog(msgWarn, fmt.Sprintf("No se detectó un índice estructurado de temas en %s.", webSnap.URL))
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "Temas abordados en %s (%d secciones):", webSnap.URL, len(webSnap.Topics))
+				for i, t := range webSnap.Topics {
+					fmt.Fprintf(&b, "\n  %d. %s", i+1, t)
+				}
+				b.WriteString("\n\nTip: usa '/web ejemplos' para ver los bloques de código o '/web guardar <#ejemplo>' para guardarlos.")
+				a.emitLog(msgOK, b.String())
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+
+			// Subcomando: /web ejemplos o /web codigo
+			if rest == "ejemplos" || rest == "codigo" || rest == "código" || rest == "examples" {
+				if webSnap == nil {
+					a.emitLog(msgWarn, "No hay ninguna página web cargada aún. Carga una primero con: /web <url> o /web <#>")
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				if len(webSnap.Examples) == 0 {
+					a.emitLog(msgWarn, fmt.Sprintf("No se encontraron bloques de código en %s.", webSnap.URL))
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "Ejemplos de código extraídos de %s (%d ejemplos):", webSnap.URL, len(webSnap.Examples))
+				for _, ex := range webSnap.Examples {
+					fmt.Fprintf(&b, "\n\n--- [Ejemplo %d] Sección: %s (%s) ---\n%s", ex.Index, ex.Section, ex.Lang, ex.Code)
+				}
+				b.WriteString("\n\nTip: usa /web guardar <#ejemplo> [nombre] para guardarlo en sandbox/ y memoria.")
+				a.emitLog(msgOK, b.String())
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+
+			// Subcomando: /web guardar <#ejemplo> [nombre_archivo]
+			if strings.HasPrefix(rest, "guardar ") || rest == "guardar" {
+				arg := strings.TrimSpace(strings.TrimPrefix(rest, "guardar"))
+				if webSnap == nil {
+					a.emitLog(msgWarn, "No hay ninguna página web cargada para guardar ejemplos.")
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				if len(webSnap.Examples) == 0 {
+					a.emitLog(msgWarn, "La página actual no contiene ejemplos de código para guardar.")
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				if arg == "" {
+					a.emitLog(msgWarn, fmt.Sprintf("Indica qué ejemplo guardar (1 a %d). Ej: /web guardar 1 [archivo.py]", len(webSnap.Examples)))
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				parts := strings.Fields(arg)
+				idx, err := strconv.Atoi(parts[0])
+				if err != nil || idx < 1 || idx > len(webSnap.Examples) {
+					a.emitLog(msgWarn, fmt.Sprintf("Número de ejemplo inválido (%s). Debe ser entre 1 y %d.", parts[0], len(webSnap.Examples)))
+					a.emit(uiEvent{kind: evDone})
+					return
+				}
+				ex := webSnap.Examples[idx-1]
+				customName := ""
+				if len(parts) > 1 {
+					customName = parts[1]
+				}
+				a.saveWebExample(workCtx, *webSnap, ex, customName)
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+
 			if rest == "" {
-				msg := "Uso: /web <url|#> [pregunta]  (ej: /web 1 ¿qué dice sobre precios?)"
+				msg := "Uso:\n  /web <url|#> [pregunta]  (ej: /web 1 ¿qué dice sobre precios?)\n  /web temas               (enumera los temas abordados en la última página)\n  /web ejemplos            (muestra los ejemplos de código extraídos)\n  /web guardar <#ejemplo>  (guarda el ejemplo oficial en sandbox y memoria)"
 				if len(searchSnap) > 0 {
 					var b strings.Builder
-					b.WriteString(msg + "\nEnlaces guardados de la última búsqueda:")
+					b.WriteString(msg + "\n\nEnlaces guardados de la última búsqueda:")
 					for i, r := range searchSnap {
 						fmt.Fprintf(&b, "\n  %d. %s — %s", i+1, r.Title, r.URL)
 					}
@@ -2269,7 +2512,7 @@ func (a *app) startChatTurn(prompt string) {
 			parts := strings.SplitN(rest, " ", 2)
 			rawTarget := strings.TrimSpace(parts[0])
 			targetURL := rawTarget
-			question := "Resume los datos principales de esta página en español."
+			question := "Explica este artículo de forma clara en español, destacando los temas que aborda y los ejemplos de código encontrados."
 			if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
 				question = strings.TrimSpace(parts[1])
 			}
@@ -2294,20 +2537,22 @@ func (a *app) startChatTurn(prompt string) {
 				}
 			}
 			a.emit(uiEvent{kind: evStatus, status: "Consultando URL..."})
-			page, err := websearch.FetchURL(workCtx, targetURL, 4000)
+			page, err := websearch.FetchURL(workCtx, targetURL, 12000)
 			if err != nil {
 				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w", err)})
 				return
 			}
+			a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
 			formatted := websearch.FormatPageForPrompt(page)
 			pageTok := estimateTokens(formatted)
-			a.logEvent("WEB_FETCH", fmt.Sprintf("url=%s tok~%d", page.URL, pageTok))
+			a.logEvent("WEB_FETCH", fmt.Sprintf("url=%s tok~%d topics=%d ex=%d", page.URL, pageTok, len(page.Topics), len(page.Examples)))
 			a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
 			if page.Title != "" {
-				a.emitLog(msgSystem, fmt.Sprintf("Página: %s (%s) · /web (~%d tok)", page.Title, page.URL, pageTok))
+				a.emitLog(msgOK, fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos de código · ~%d tok", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok))
 			} else {
-				a.emitLog(msgSystem, fmt.Sprintf("Página: %s · /web (~%d tok)", page.URL, pageTok))
+				a.emitLog(msgOK, fmt.Sprintf("Página: %s · %d temas · %d ejemplos de código · ~%d tok", page.URL, len(page.Topics), len(page.Examples), pageTok))
 			}
+			a.emitLog(msgSystem, "Tip: escribe 'dime los temas que aborda', /web temas, o /web ejemplos para ver los códigos.")
 			userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, formatted)
 			forceNoTools = true
 
@@ -2348,21 +2593,26 @@ func (a *app) startChatTurn(prompt string) {
 		case !strings.HasPrefix(prompt, "/"):
 			if targetURL, question, ok := extractDirectURLIntent(prompt); ok {
 				a.emit(uiEvent{kind: evStatus, status: "Leyendo página..."})
-				page, err := websearch.FetchURL(workCtx, targetURL, 4000)
+				page, err := websearch.FetchURL(workCtx, targetURL, 12000)
 				if err != nil {
 					a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w (no se usó el modelo para evitar inventar)", err)})
 					return
 				}
+				a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
 				formatted := websearch.FormatPageForPrompt(page)
 				pageTok := estimateTokens(formatted)
-				a.logEvent("WEB_FETCH", fmt.Sprintf("auto url=%s tok~%d", page.URL, pageTok))
+				a.logEvent("WEB_FETCH", fmt.Sprintf("auto url=%s tok~%d topics=%d ex=%d", page.URL, pageTok, len(page.Topics), len(page.Examples)))
 				a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
 				if page.Title != "" {
-					a.emitLog(msgSystem, fmt.Sprintf("Página: %s (%s) · lectura auto (~%d tok)", page.Title, page.URL, pageTok))
+					a.emitLog(msgOK, fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos · lectura auto (~%d tok)", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok))
 				} else {
-					a.emitLog(msgSystem, fmt.Sprintf("Página: %s · lectura auto (~%d tok)", page.URL, pageTok))
+					a.emitLog(msgOK, fmt.Sprintf("Página: %s · %d temas · %d ejemplos · lectura auto (~%d tok)", page.URL, len(page.Topics), len(page.Examples), pageTok))
 				}
+				a.emitLog(msgSystem, "Tip: escribe 'dime los temas que aborda', /web temas, /web ejemplos o /web guardar <#>.")
 				userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, formatted)
+				forceNoTools = true
+			} else if webSnap != nil && hasWebFollowUpIntent(prompt) {
+				userPrompt = prompt + formatActiveWebReference(*webSnap)
 				forceNoTools = true
 			}
 		}
@@ -2558,10 +2808,11 @@ func (a *app) startChatTurn(prompt string) {
 					}
 					var args fetchWebArgs
 					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-					page, err := websearch.FetchURL(workCtx, args.URL, 4000)
+					page, err := websearch.FetchURL(workCtx, args.URL, 12000)
 					if err != nil {
 						toolOutput = fmt.Sprintf("Error leyendo la página: %v", err)
 					} else {
+						a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
 						toolOutput = websearch.FormatPageForPrompt(page)
 					}
 					tTok := estimateTokens(toolOutput)
@@ -3692,7 +3943,8 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "WEB Y ARCHIVOS"},
 			{ansiFgWhite, "/buscar <q> -> busca en internet  |  Ej: /buscar euro en dolares"},
-			{ansiFgWhite, "/web <url|#> [preg] -> lee URL o #enlace de /buscar  |  Ej: /web 2 novedades"},
+			{ansiFgWhite, "/web <url|#> [preg] -> lee URL o #enlace de /buscar  |  Ej: /web https://es.wikipedia.org/wiki/Python"},
+			{ansiFgWhite, "/web temas | /web ejemplos | /web guardar <#> [arch] -> enumera temas, cita y guarda ejemplos"},
 			{ansiFgWhite, "/archivo <ruta> [orden] -> lee txt  |  Ej: /archivo ./guia.txt resume"},
 			{ansiFgWhite, "/resumir <ruta> -> resumen rápido (/leer /file /resume)  |  Ej: /resumir ./nota.md"},
 			{ansiFgWhite, "lee <url> -> lectura auto en charla  |  Ej: lee https://es.wikipedia.org/wiki/Go"},
