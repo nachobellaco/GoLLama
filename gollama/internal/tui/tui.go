@@ -77,6 +77,7 @@ const (
 	panelSessions
 	panelSettings
 	panelLog
+	panelThoughts
 	panelHelp
 )
 
@@ -291,6 +292,8 @@ type app struct {
 	truthInputMode     string
 	health             portHealth
 	lastSearchResults  []websearch.Result
+	lastThought        string
+	thoughtHistory     []string
 	evLog              *eventLogger
 
 	busy               bool
@@ -1181,6 +1184,13 @@ func (a *app) executeAction(action string) {
 		} else {
 			a.panel = panelLog
 		}
+	case "toggle_thoughts":
+		a.panelScroll = 0
+		if a.panel == panelThoughts {
+			a.panel = panelNone
+		} else {
+			a.panel = panelThoughts
+		}
 	case "log_clear":
 		if a.evLog != nil {
 			if err := a.evLog.Clear(); err != nil {
@@ -2044,6 +2054,15 @@ func (a *app) startChatTurn(prompt string) {
 			a.emit(uiEvent{kind: evStatus, status: fmt.Sprintf("Generando (%s %s @ %s)...", modelSlot, active.Name, shortHostPort(targetLabel))})
 			a.emit(uiEvent{kind: evStartStream, prefix: "IA > "})
 
+			// Capturar el pensamiento / razonamiento acumulado o el bloque de prompt enviado al modelo
+			thoughtSummary := fmt.Sprintf("[%s] Pregunta/Turno %s (Modelo: %s · Host: %s)\nPrompt principal:\n%s",
+				time.Now().Format("15:04:05"), active.Name, active.Model, shortHostPort(targetLabel), truncateOneBlock(userPrompt, 1200))
+			a.lastThought = thoughtSummary
+			a.thoughtHistory = append(a.thoughtHistory, thoughtSummary)
+			if len(a.thoughtHistory) > 50 {
+				a.thoughtHistory = a.thoughtHistory[len(a.thoughtHistory)-50:]
+			}
+
 			res, err := activeClient.ChatStream(workCtx, llama.ChatRequest{
 				Model:         active.Model,
 				Messages:      reqMsgs,
@@ -2109,6 +2128,20 @@ func (a *app) startChatTurn(prompt string) {
 				tilde, promptTok, tilde, genTok, tilde, totalTok, toolSchemaTok)})
 
 			reqMsgs = append(reqMsgs, llama.Message{Role: "assistant", Content: res.Text, ToolCalls: res.ToolCalls})
+
+			var toolSummaryParts []string
+			for _, tc := range res.ToolCalls {
+				toolSummaryParts = append(toolSummaryParts, fmt.Sprintf("Herramienta: %s\nArgumentos:\n%s", tc.Function.Name, tc.Function.Arguments))
+			}
+			if len(toolSummaryParts) > 0 {
+				tcThought := fmt.Sprintf("[%s] Llamada a herramientas en %s:\n%s\nRespuesta del modelo:\n%s",
+					time.Now().Format("15:04:05"), active.Name, strings.Join(toolSummaryParts, "\n\n"), truncateOneBlock(res.Text, 800))
+				a.lastThought = tcThought
+				a.thoughtHistory = append(a.thoughtHistory, tcThought)
+				if len(a.thoughtHistory) > 50 {
+					a.thoughtHistory = a.thoughtHistory[len(a.thoughtHistory)-50:]
+				}
+			}
 
 			for _, tc := range res.ToolCalls {
 				var toolOutput string
@@ -2941,6 +2974,7 @@ func (a *app) buttonDefs() []btnDef {
 		{label: " Ajustes ", action: "toggle_settings", active: a.panel == panelSettings},
 		{label: " Compactar ", action: "compact_now", active: false},
 		{label: " Log ", action: "toggle_log", active: a.panel == panelLog},
+		{label: " Pensamientos ", action: "toggle_thoughts", active: a.panel == panelThoughts},
 		{label: " Exportar ", action: "export_chat", active: false},
 		{label: " F8 Ayuda ", action: "toggle_help", active: a.panel == panelHelp},
 		{label: " F9 Limpiar ", action: "clear_chat", active: false},
