@@ -49,8 +49,10 @@ type inputEvent struct {
 	mouseY int // 1-indexed
 }
 
+var bracketedPasteActive bool
+
 // parseInputChunk decodifica teclas, F1-F10, flechas y eventos de ratón SGR desde bytes crudos.
-// También descarta marcadores bracketed paste (\x1b[200~ / \x1b[201~) para no mostrar basura.
+// También procesa marcadores bracketed paste (\x1b[200~ / \x1b[201~) para evitar ráfagas de Enter al pegar bloques multilínea.
 func parseInputChunk(data []byte) ([]inputEvent, []byte) {
 	var events []inputEvent
 	i := 0
@@ -77,8 +79,9 @@ func parseInputChunk(data []byte) ([]inputEvent, []byte) {
 				final := data[end]
 				i = end + 1
 
-				// Ignorar marcadores de bracketed paste.
+				// Procesar marcadores de bracketed paste.
 				if final == '~' && (params == "200" || params == "201") {
+					bracketedPasteActive = (params == "200")
 					continue
 				}
 				if ev, ok := decodeCSI(params, final); ok {
@@ -135,7 +138,12 @@ func parseInputChunk(data []byte) ([]inputEvent, []byte) {
 			events = append(events, inputEvent{kind: keyCtrlU})
 			i++
 		case '\r', '\n':
-			events = append(events, inputEvent{kind: keyEnter})
+			if bracketedPasteActive {
+				// Dentro de bracketed paste, convertir salto de línea en espacio para no disparar Enter masivos
+				events = append(events, inputEvent{kind: keyRune, r: ' '})
+			} else {
+				events = append(events, inputEvent{kind: keyEnter})
+			}
 			i++
 		case 0x7f, 0x08:
 			events = append(events, inputEvent{kind: keyBackspace})

@@ -1658,17 +1658,29 @@ func (a *app) handleSubmit(prompt string) {
 		}
 		return
 
-	case strings.HasPrefix(prompt, "/guardar "):
-		note := strings.TrimSpace(strings.TrimPrefix(prompt, "/guardar "))
-		if note == "" {
-			a.addLog(msgWarn, "Uso: /guardar <nota o regla>")
+	case strings.HasPrefix(prompt, "/guardar ") || strings.HasPrefix(prompt, "/guardar_archivo ") || strings.HasPrefix(prompt, "/guardar_script "):
+		arg := strings.TrimSpace(prompt)
+		if strings.HasPrefix(arg, "/guardar ") {
+			arg = strings.TrimSpace(strings.TrimPrefix(arg, "/guardar "))
+		} else if strings.HasPrefix(arg, "/guardar_archivo ") {
+			arg = "archivo " + strings.TrimSpace(strings.TrimPrefix(arg, "/guardar_archivo "))
+		} else {
+			arg = "script " + strings.TrimSpace(strings.TrimPrefix(arg, "/guardar_script "))
+		}
+		if arg == "" {
+			a.addLog(msgWarn, "Uso: /guardar <nota> · /guardar archivo <ruta> · /guardar script <nombre> · /guardar lua")
 			return
 		}
-		a.startManualNoteSave(note)
+		a.startManualNoteSave(arg)
 		return
 
 	case prompt == "/guardar":
-		a.addLog(msgWarn, "Uso en TUI: /guardar <nota> (pide confirmación con botones [S: Guardar] / [N: Cancelar]).")
+		a.addLog(msgSystem, "Uso en TUI:\n  /guardar <nota o regla>\n  /guardar archivo <ruta> (o /guardar script <nombre>)\n  /guardar lua (guarda plantilla Lua avanzada en memoria y sandbox)\n  /guardar importar <data/errors_memory.json>\n  (Pide confirmación antes de guardar en disco)")
+		return
+
+	case strings.HasPrefix(prompt, "/memoria importar ") || strings.HasPrefix(prompt, "/memoria import "):
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/memoria importar "), "/memoria import "))
+		a.startManualNoteSave("importar " + target)
 		return
 
 	case prompt == "/archivo" || prompt == "/leer" || prompt == "/file" || prompt == "/resumir" || prompt == "/resume":
@@ -1764,7 +1776,205 @@ func (a *app) handleSandboxCommand(arg string) {
 	a.addLog(msgOK, fmt.Sprintf("Ruta segura activada: %s", resolved))
 }
 
-func (a *app) startManualNoteSave(note string) {
+const advancedLuaTemplate = `-- ============================================================================
+-- PLANTILLA LUA AVANZADA PARA GOLLAMA (SANDBOX, TESTS Y PRODUCCIÓN)
+-- ============================================================================
+-- 1. Manejo seguro de errores con pcall / xpcall y debug.traceback.
+-- 2. Sistema de pruebas unitarias con aserciones [OK] y [FAIL] auditables.
+-- 3. Programación Orientada a Objetos (metatablas, __index y constructores).
+-- 4. Manipulación robusta de strings, patrones (%d, %a, etc.) y tablas.
+-- 5. Manejo seguro de archivos y persistencia sin fugas de descriptores.
+-- ============================================================================
+
+local M = {}
+
+-- ----------------------------------------------------------------------------
+-- 1. Mini-Framework de Pruebas Unitarias y Aserciones
+-- ----------------------------------------------------------------------------
+local TestRunner = {
+    passed = 0,
+    failed = 0,
+    cases = {}
+}
+
+function TestRunner:assert(cond, desc)
+    if cond then
+        self.passed = self.passed + 1
+        print(string.format("[OK] %s", desc))
+        table.insert(self.cases, { status = "OK", desc = desc })
+        return true
+    else
+        self.failed = self.failed + 1
+        print(string.format("[FAIL] %s", desc))
+        table.insert(self.cases, { status = "FAIL", desc = desc })
+        return false
+    end
+end
+
+function TestRunner:assertEqual(actual, expected, desc)
+    local ok = (actual == expected)
+    local fullDesc = string.format("%s (esperado: %s, obtenido: %s)", desc, tostring(expected), tostring(actual))
+    return self:assert(ok, fullDesc)
+end
+
+function TestRunner:summary()
+    local total = self.passed + self.failed
+    print(string.format("\nCasos: %d OK · %d FALLOS · 0 omitidos (total %d, exit=%d)",
+        self.passed, self.failed, total, (self.failed == 0 and 0 or 1)))
+    return self.failed == 0
+end
+
+-- ----------------------------------------------------------------------------
+-- 2. Ejecución Protegida contra Errores (pcall / xpcall)
+-- ----------------------------------------------------------------------------
+function M.safeCall(fn, ...)
+    local args = { ... }
+    local status, result = xpcall(function()
+        return fn(table.unpack(args))
+    end, function(err)
+        return debug.traceback(tostring(err), 2)
+    end)
+    return status, result
+end
+
+-- ----------------------------------------------------------------------------
+-- 3. Clase / Objeto Base con Metatablas (POO en Lua)
+-- ----------------------------------------------------------------------------
+local Entidad = {}
+Entidad.__index = Entidad
+
+function Entidad:new(id, nombre, atributos)
+    local self = setmetatable({}, Entidad)
+    self.id = id or "sin-id"
+    self.nombre = nombre or "anónimo"
+    self.atributos = atributos or {}
+    self.activo = true
+    return self
+end
+
+function Entidad:actualizarAtributo(clave, valor)
+    if type(clave) ~= "string" or clave == "" then
+        error("La clave de atributo debe ser una cadena no vacía")
+    end
+    self.atributos[clave] = valor
+    return true
+end
+
+function Entidad:obtener(clave, default)
+    local v = self.atributos[clave]
+    if v == nil then return default end
+    return v
+end
+
+M.Entidad = Entidad
+
+-- ----------------------------------------------------------------------------
+-- 4. Utilidades de Strings y Patrones Lua
+-- ----------------------------------------------------------------------------
+function M.extraerNumeros(texto)
+    local nums = {}
+    for num in string.gmatch(texto, "%d+") do
+        table.insert(nums, tonumber(num))
+    end
+    return nums
+end
+
+function M.limpiarEspacios(texto)
+    return (string.gsub(texto, "^%s*(.-)%s*$", "%1"))
+end
+
+-- ----------------------------------------------------------------------------
+-- 5. Suite de Pruebas Automáticas Ejecutable
+-- ----------------------------------------------------------------------------
+function M.ejecutarPruebas()
+    print("=== INICIANDO PRUEBAS LUA (AUDITORÍA GOLLAMA) ===")
+    
+    -- Caso 1: Creación de Entidad y lectura de atributos
+    local e = Entidad:new("ent-01", "Servidor Web", { puerto = 8080 })
+    TestRunner:assertEqual(e.nombre, "Servidor Web", "Nombre de entidad correcto")
+    TestRunner:assertEqual(e:obtener("puerto"), 8080, "Atributo numérico recuperado")
+    
+    -- Caso 2: Manejo de errores protegidos con pcall
+    local okError, _ = M.safeCall(function()
+        e:actualizarAtributo("", 123)
+    end)
+    TestRunner:assert(not okError, "Error controlado ante clave de atributo vacía")
+    
+    -- Caso 3: Patrones y extracción de números
+    local lista = M.extraerNumeros("puerto 8080 y 8082 activos")
+    TestRunner:assertEqual(#lista, 2, "Extracción de 2 números mediante patrones")
+    TestRunner:assertEqual(lista[1], 8080, "Primer número extraído es 8080")
+    
+    -- Caso 4: Limpieza de espacios
+    local limpio = M.limpiarEspacios("   hola mundo   ")
+    TestRunner:assertEqual(limpio, "hola mundo", "Trim de espacios en string")
+    
+    return TestRunner:summary()
+end
+
+-- Ejecutar automáticamente si se invoca como script principal
+if arg and arg[0] then
+    local exito = M.ejecutarPruebas()
+    if not exito then
+        os.exit(1)
+    end
+end
+
+return M
+`
+
+func (a *app) resolvePotentialFilePath(rawPath string) (string, bool) {
+	raw := expandHomePath(strings.TrimSpace(rawPath))
+	if raw == "" {
+		return "", false
+	}
+	candidates := []string{
+		raw,
+		filepath.Join(a.cfg.SandboxDir, raw),
+		filepath.Join("sandbox", raw),
+		filepath.Join(a.cfg.DataDir, raw),
+	}
+	for _, c := range candidates {
+		info, err := os.Stat(c)
+		if err == nil && !info.IsDir() {
+			return c, true
+		}
+	}
+	return raw, false
+}
+
+func extractTitleFromCode(code, filename, ctxName string) string {
+	lines := strings.Split(code, "\n")
+	for i := 0; i < len(lines) && i < 15; i++ {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		for _, prefix := range []string{"--", "//", "#", "/*", "*"} {
+			if strings.HasPrefix(line, prefix) {
+				clean := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+				clean = strings.Trim(clean, "-=*# ")
+				if len(clean) >= 4 {
+					if len(clean) > 80 {
+						clean = clean[:77] + "..."
+					}
+					return clean
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("Script %s (%s)", filename, ctxName)
+}
+
+func previewSnippet(text string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	return string(runes[:maxRunes]) + "\n... (contenido restante disponible en memoria) ..."
+}
+
+func (a *app) startManualNoteSave(rawArg string) {
 	if a.busy {
 		a.addLog(msgWarn, "Espera a que termine la operación actual.")
 		return
@@ -1775,9 +1985,132 @@ func (a *app) startManualNoteSave(note string) {
 	a.taskCancel = cancel
 	go func() {
 		defer cancel()
-		ok := a.askConfirm(workCtx, "Guardar nota en memoria", note, "S: Guardar", "N: Cancelar")
+
+		arg := strings.TrimSpace(rawArg)
+
+		// 1. Caso: Importación de archivo JSON o exportación
+		if strings.HasPrefix(arg, "importar ") || strings.HasPrefix(arg, "import ") {
+			srcPath := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(arg, "importar "), "import "))
+			if srcPath == "" {
+				srcPath = filepath.Join(a.cfg.DataDir, "errors_memory.json")
+			}
+			resolved := expandHomePath(srcPath)
+			if !filepath.IsAbs(resolved) {
+				if _, err := os.Stat(resolved); err != nil {
+					candidate := filepath.Join(a.cfg.DataDir, resolved)
+					if _, errC := os.Stat(candidate); errC == nil {
+						resolved = candidate
+					}
+				}
+			}
+			if strings.HasSuffix(strings.ToLower(resolved), ".json") {
+				imp, upd, err := a.mem.ImportJSON(resolved)
+				if err != nil {
+					a.emitLog(msgError, fmt.Sprintf("Error importando JSON %s: %v", resolved, err))
+				} else {
+					a.emitLog(msgOK, fmt.Sprintf("Memoria actualizada desde %s: %d importadas, %d actualizadas.", filepath.Base(resolved), imp, upd))
+				}
+			} else if a.truthStore != nil {
+				imp, upd, skip, err := a.truthStore.ImportFromText(resolved)
+				if err != nil {
+					a.emitLog(msgError, fmt.Sprintf("Error importando texto %s: %v", resolved, err))
+				} else {
+					a.emitLog(msgOK, fmt.Sprintf("Verdad actualizada desde %s: %d nuevas, %d actualizadas, %d omitidas.", filepath.Base(resolved), imp, upd, skip))
+				}
+			} else {
+				a.emitLog(msgWarn, "Formato no reconocido. Usa un archivo .json de memoria o .txt de Verdad.")
+			}
+			a.emit(uiEvent{kind: evDone})
+			return
+		}
+
+		// 2. Caso: Plantilla Lua Avanzada incorporada (/guardar lua)
+		lower := strings.ToLower(arg)
+		if lower == "lua" || lower == "plantilla lua" || lower == "plantilla" || lower == "template lua" {
+			targetFile := filepath.Join(a.cfg.SandboxDir, "plantilla.lua")
+			_ = os.MkdirAll(a.cfg.SandboxDir, 0o755)
+			_ = os.WriteFile(targetFile, []byte(advancedLuaTemplate), 0o644)
+
+			title := "PLANTILLA LUA AVANZADA: Manejo Seguro con pcall, Asserts [OK]/[FAIL] y Patrones"
+			preview := fmt.Sprintf("Plantilla Lua Avanzada para sandbox y pruebas automáticas.\nArchivo generado: %s\n\nVista previa:\n%s",
+				targetFile, previewSnippet(advancedLuaTemplate, 180))
+			ok := a.askConfirm(workCtx, "Guardar plantilla Lua en memoria", preview, "S: Guardar", "N: Cancelar")
+			if ok {
+				tags := []string{"lua", "plantilla", "sandbox", "pcall", "assert", "avanzado"}
+				saved, err := a.mem.Save("lua", title, advancedLuaTemplate, tags)
+				if err != nil {
+					a.emit(uiEvent{kind: evDone, err: err})
+					return
+				}
+				a.logEvent("MEMORY_SAVE", fmt.Sprintf("lua_template id=%s", saved.ID))
+				a.emitLog(msgOK, fmt.Sprintf("Plantilla Lua guardada en memoria (%s) y disponible en %s.", saved.ID, targetFile))
+			} else {
+				a.emitLog(msgSystem, fmt.Sprintf("Guardado cancelado. El archivo sigue listo en %s.", targetFile))
+			}
+			a.emit(uiEvent{kind: evDone})
+			return
+		}
+
+		// 3. Caso: Archivo / script en disco
+		isExplicitFile := false
+		filePath := arg
+		if strings.HasPrefix(arg, "archivo ") {
+			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "archivo "))
+			isExplicitFile = true
+		} else if strings.HasPrefix(arg, "file ") {
+			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "file "))
+			isExplicitFile = true
+		} else if strings.HasPrefix(arg, "script ") {
+			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "script "))
+			isExplicitFile = true
+		} else if strings.HasPrefix(arg, "sandbox ") {
+			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "sandbox "))
+			isExplicitFile = true
+		}
+
+		cleanPath, isFileFound := a.resolvePotentialFilePath(filePath)
+		if isExplicitFile || isFileFound {
+			if !isFileFound {
+				a.emitLog(msgError, fmt.Sprintf("No se encontró el archivo: %s", filePath))
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+			content, _, _, err := readLocalTextFile(cleanPath, 256*1024)
+			if err != nil {
+				a.emitLog(msgError, fmt.Sprintf("No se pudo leer %s: %v", cleanPath, err))
+				a.emit(uiEvent{kind: evDone})
+				return
+			}
+			baseName := filepath.Base(cleanPath)
+			ext := strings.ToLower(filepath.Ext(cleanPath))
+			ctxName := strings.TrimPrefix(ext, ".")
+			if ctxName == "" {
+				ctxName = "archivo"
+			}
+			title := extractTitleFromCode(content, baseName, ctxName)
+			preview := fmt.Sprintf("Guardar archivo %s en memoria:\nContexto: %s\nBytes: %d\n\nVista previa:\n%s",
+				baseName, ctxName, len(content), previewSnippet(content, 180))
+			ok := a.askConfirm(workCtx, fmt.Sprintf("Guardar %s en memoria", baseName), preview, "S: Guardar", "N: Cancelar")
+			if ok {
+				tags := []string{ctxName, "archivo", baseName, "plantilla"}
+				saved, err := a.mem.Save(ctxName, title, content, tags)
+				if err != nil {
+					a.emit(uiEvent{kind: evDone, err: err})
+					return
+				}
+				a.logEvent("MEMORY_SAVE", fmt.Sprintf("file id=%s file=%s", saved.ID, baseName))
+				a.emitLog(msgOK, fmt.Sprintf("Archivo guardado en memoria (%s): %s (%d bytes).", saved.ID, baseName, len(content)))
+			} else {
+				a.emitLog(msgSystem, "Guardado cancelado.")
+			}
+			a.emit(uiEvent{kind: evDone})
+			return
+		}
+
+		// 4. Caso general: Nota de texto plano
+		ok := a.askConfirm(workCtx, "Guardar nota en memoria", arg, "S: Guardar", "N: Cancelar")
 		if ok {
-			saved, err := a.mem.Save("nota", note, note, []string{"nota"})
+			saved, err := a.mem.Save("nota", arg, arg, []string{"nota"})
 			if err != nil {
 				a.emit(uiEvent{kind: evDone, err: err})
 				return
@@ -3396,7 +3729,8 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "MEMORIA DE NOTAS Y VERDAD (SQLite 5 MB)"},
 			{ansiFgWhite, "/memoria -> ver notas/errores (acceso: 3 roles)  |  Ej: /memoria"},
-			{ansiFgWhite, "/guardar <nota> -> guarda con confirmar  |  Ej: /guardar mi perro es pluto"},
+			{ansiFgWhite, "/guardar <nota> · /guardar archivo <ruta> · /guardar script <nombre> · /guardar lua"},
+			{ansiFgWhite, "/guardar importar <data/errors_memory.json> -> importa notas a memoria JSON"},
 			{ansiFgWhite, "/olvidar <id> -> borra nota  |  Ej: /olvidar err-17355"},
 			{ansiFgWhite, "/verdad -> revisor/editor (éxitos, fallos, fallos ocultos, [PROBADO] vs [OPINIÓN MODELO])"},
 			{ansiFgWhite, "/verdad volumenes -> ver archivos verdad_001.db (rotación auto 5 MB)  |  Ej: /verdad volumenes"},

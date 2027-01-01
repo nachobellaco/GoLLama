@@ -378,6 +378,87 @@ func (s *Store) load() error {
 	return nil
 }
 
+func (s *Store) FilePath() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.filePath
+}
+
+// ImportJSON importa o actualiza entradas desde un archivo JSON (array de Entry o exportación de memoria).
+func (s *Store) ImportJSON(srcPath string) (imported, updated int, err error) {
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	var incoming []Entry
+	if err := json.Unmarshal(raw, &incoming); err != nil {
+		var single Entry
+		if errSingle := json.Unmarshal(raw, &single); errSingle == nil && (single.Solution != "" || single.Error != "") {
+			incoming = []Entry{single}
+		} else {
+			return 0, 0, fmt.Errorf("JSON inválido: %w", err)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+
+	for _, in := range incoming {
+		inErr := strings.TrimSpace(in.Error)
+		inSol := strings.TrimSpace(in.Solution)
+		if inSol == "" && inErr != "" {
+			inSol = inErr
+		} else if inErr == "" && inSol != "" {
+			inErr = inSol
+		}
+		if inErr == "" && inSol == "" {
+			continue
+		}
+
+		found := false
+		for i := range s.items {
+			if strings.EqualFold(s.items[i].Error, inErr) {
+				s.items[i].Solution = inSol
+				if in.Context != "" {
+					s.items[i].Context = in.Context
+				}
+				if len(in.Tags) > 0 {
+					s.items[i].Tags = in.Tags
+				}
+				s.items[i].Hits++
+				s.items[i].UpdatedAt = now
+				updated++
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			id := in.ID
+			if id == "" {
+				id = fmt.Sprintf("err-%d", now.UnixNano()+int64(imported))
+			}
+			s.items = append(s.items, Entry{
+				ID:        id,
+				Context:   in.Context,
+				Error:     inErr,
+				Solution:  inSol,
+				Tags:      in.Tags,
+				Hits:      max(1, in.Hits),
+				CreatedAt: now,
+				UpdatedAt: now,
+			})
+			imported++
+		}
+	}
+
+	if imported > 0 || updated > 0 {
+		_ = s.saveLocked()
+	}
+	return imported, updated, nil
+}
+
 func (s *Store) saveLocked() error {
 	raw, err := json.MarshalIndent(s.items, "", "  ")
 	if err != nil {
@@ -389,3 +470,4 @@ func (s *Store) saveLocked() error {
 	}
 	return os.Rename(tmp, s.filePath)
 }
+
