@@ -3386,6 +3386,7 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgWhite, "/sandbox mejorar <arch> [orden]  |  Ej: /sandbox mejorar calc.py agrega menú"},
 			{ansiFgWhite, "/sandbox env | py venv | py install <pkg>  |  Ej: /sandbox py install colorama"},
 			{ansiFgWhite, "/sandbox go init | go get <mod> | go tidy|vet|test|build  |  Ej: /sandbox go vet"},
+			{ansiFgWhite, "Soporte completo para scripts .sh, .py, .go, .js, .ts y .lua en sandbox y bucle agent"},
 			{ansiFgWhite, "/log | /log limpiar -> ver eventos  |  Ej: /log"},
 			{ansiFgWhite, "/exportar -> guarda chat+log y copia  |  Ej: /exportar"},
 			{ansiFgWhite, "/perfil <modo> -> charla/programador/agente  |  Ej: /perfil programador"},

@@ -356,7 +356,7 @@ func buildFromEnv(envFile string, loaded bool) Config {
 		SandboxDir:            envOr("SANDBOX_DIR", "./sandbox"),
 		SandboxTimeoutSec:     sandboxTimeout,
 		SandboxMaxOutputChars: sandboxMaxOut,
-		SandboxAllowedExt:     envCSV("SANDBOX_ALLOWED_EXT", []string{".sh", ".py", ".go", ".js", ".ts"}),
+		SandboxAllowedExt:     envCSV("SANDBOX_ALLOWED_EXT", []string{".sh", ".py", ".go", ".js", ".ts", ".lua"}),
 		PythonPipIndexURL:     strings.TrimSpace(os.Getenv("PYTHON_PIP_INDEX_URL")),
 		PythonPipTrustedHosts: envRawCSV("PYTHON_PIP_TRUSTED_HOSTS"),
 		PythonPipAllowHTTP:    envBool("PYTHON_PIP_ALLOW_HTTP", false),

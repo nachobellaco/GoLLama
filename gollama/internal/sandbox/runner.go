@@ -451,6 +451,12 @@ func buildCommand(safeRoot, script string, extraArgs []string) (string, []string
 			return npx, append([]string{"tsx", script}, extraArgs...), nil
 		}
 		return "", nil, errors.New("no se encontró npx para ejecutar archivos .ts")
+	case ".lua":
+		bin := findFirst("lua", "luajit")
+		if bin == "" {
+			return "", nil, errors.New("no se encontró lua ni luajit en el sistema")
+		}
+		return bin, append([]string{script}, extraArgs...), nil
 	default:
 		return "", nil, fmt.Errorf("no hay intérprete seguro configurado para %q", ext)
 	}
