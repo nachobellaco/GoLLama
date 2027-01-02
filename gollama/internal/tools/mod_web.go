@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -16,15 +17,38 @@ import (
 
 type webModule struct{}
 
+var (
+	reInlineHTTPURL = regexp.MustCompile(`https?://\S+`)
+	urlIntentVerbs  = []string{
+		"lee ", "leer ", "leeme ", "léeme ",
+		"resume ", "resumir ", "resumeme ", "resúmeme ",
+		"abre ", "abrir ", "consulta ", "consultar ",
+		"explica ", "explicar ", "revisa ", "revisar ",
+		"mira ", "analiza ", "analizar ",
+	}
+)
+
 func (m *webModule) ID() string    { return "web" }
 func (m *webModule) Title() string { return "Web y Extracción Estructurada" }
 func (m *webModule) Group() string { return "WEB Y ARCHIVOS" }
 func (m *webModule) Description() string {
-	return "Búsqueda web, lectura de URLs con extracción de temas/ejemplos y guardado citado en sandbox y memoria."
+	return "Búsqueda web, lectura de URLs (directa o /web), extracción de temas/ejemplos y guardado citado en sandbox y memoria."
 }
 
 func (m *webModule) Commands() []core.CommandHelp {
 	return []core.CommandHelp{
+		{
+			Group:   m.Group(),
+			Syntax:  "/buscar <consulta>",
+			Example: "/buscar euro en dolares",
+			Summary: "busca en internet y guarda los enlaces para abrirlos con /web <#>",
+		},
+		{
+			Group:   m.Group(),
+			Syntax:  "/web <url|#> [pregunta]",
+			Example: "/web https://es.wikipedia.org/wiki/Python",
+			Summary: "lee URL o enlace # de /buscar y se lo pasa al modelo",
+		},
 		{
 			Group:   m.Group(),
 			Syntax:  "/web temas",
@@ -145,8 +169,208 @@ func (m *webModule) HandleCommand(_ context.Context, host core.UIHost, hub *core
 		return true, nil
 	}
 
-	// /web <url|#> [pregunta] sigue pasando al turno de chat del núcleo para enviar la página al LLM.
+	// /web <url|#> [pregunta] pasa al turno de chat donde PreparePrompt hace la lectura.
 	return false, nil
+}
+
+// PreparePrompt preprocesa /buscar <consulta>, /web <url|#> [preg], detección directa de URLs y repreguntas web.
+func (m *webModule) PreparePrompt(ctx context.Context, host core.UIHost, hub *core.Hub, prompt string, budget int) core.PromptResult {
+	if hub == nil || hub.Config == nil {
+		return core.PromptResult{}
+	}
+	active := hub.Config.ActiveProfile()
+	webFetchChars, webPromptChars := computeWebCharBudgets(budget, active.MaxTokens)
+	slot := host.ActiveSlot()
+
+	switch {
+	case strings.HasPrefix(prompt, "/buscar "):
+		query := strings.TrimSpace(strings.TrimPrefix(prompt, "/buscar "))
+		if query == "" {
+			host.Log("warn", "Uso: /buscar <consulta>")
+			return core.PromptResult{Matched: true, Abort: true}
+		}
+		host.SetStatus("Buscando en web...")
+		results, err := websearch.Search(ctx, query, hub.Config.WebMaxResults)
+		if err != nil {
+			return core.PromptResult{Matched: true, Abort: true, Err: fmt.Errorf("error en búsqueda web: %w", err)}
+		}
+		if len(results) == 0 {
+			host.Log("system", "No se encontraron resultados.")
+			return core.PromptResult{Matched: true, Abort: true}
+		}
+		host.SetLastSearchResults(results)
+		formatted := websearch.FormatResultsForPrompt(query, results)
+		searchTok := estimateTokens(formatted)
+		var src strings.Builder
+		fmt.Fprintf(&src, "Fuentes (%d) · herramienta /buscar (~%d tok):", len(results), searchTok)
+		for i, r := range results {
+			fmt.Fprintf(&src, "\n  %d. %s — %s", i+1, r.Title, r.URL)
+		}
+		src.WriteString("\n  Tip: usa /web 1 [pregunta] para abrir y preguntar sobre cualquiera de estos enlaces.")
+		host.LogEvent("WEB_SEARCH", fmt.Sprintf("q=%q res=%d tok~%d", query, len(results), searchTok))
+		host.AddTokens(slot, searchTok)
+		host.Log("system", src.String())
+		return core.PromptResult{
+			Matched:      true,
+			UserPrompt:   fmt.Sprintf("Pregunta del usuario: %s\n\n%s", query, formatted),
+			ForceNoTools: true,
+		}
+
+	case prompt == "/web" || strings.HasPrefix(prompt, "/web "):
+		rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web"))
+		parts := strings.SplitN(rest, " ", 2)
+		rawTarget := strings.TrimSpace(parts[0])
+		targetURL := rawTarget
+		question := "Explica este artículo de forma clara en español, destacando los temas que aborda y los ejemplos de código encontrados."
+		if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+			question = strings.TrimSpace(parts[1])
+		}
+		numCandidate := strings.Trim(rawTarget, "#.")
+		searchSnap := host.LastSearchResults()
+		if numCandidate != "" {
+			if idx, numErr := strconv.Atoi(numCandidate); numErr == nil {
+				if len(searchSnap) == 0 {
+					host.Log("warn", "No hay enlaces de /buscar guardados aún. Ejecuta primero: /buscar <consulta>")
+					return core.PromptResult{Matched: true, Abort: true}
+				}
+				if idx < 1 || idx > len(searchSnap) {
+					host.Log("warn", fmt.Sprintf("Número fuera de rango (%d). Usa un número entre 1 y %d.", idx, len(searchSnap)))
+					return core.PromptResult{Matched: true, Abort: true}
+				}
+				picked := searchSnap[idx-1]
+				targetURL = picked.URL
+				host.LogEvent("WEB_PICK", fmt.Sprintf("idx=%d url=%s", idx, picked.URL))
+				host.Log("system", fmt.Sprintf("Enlace #%d de /buscar: %s — %s", idx, picked.Title, picked.URL))
+			}
+		}
+		host.SetStatus("Consultando URL...")
+		page, err := websearch.FetchURL(ctx, targetURL, webFetchChars)
+		if err != nil {
+			return core.PromptResult{Matched: true, Abort: true, Err: fmt.Errorf("error leyendo la página: %w", err)}
+		}
+		host.SetLastWebPage(&page)
+		formatted := websearch.FormatPageForPromptBudgetWithInstructions(page, webPromptChars, hub.Config.Prompts.WebInstructions)
+		pageTok := estimateTokens(formatted)
+		host.LogEvent("WEB_FETCH", fmt.Sprintf("url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, budget, len(page.Topics), len(page.Examples)))
+		host.AddTokens(slot, pageTok)
+		if page.Title != "" {
+			host.Log("ok", fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos de código · ~%d tok (ctx %d)", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok, budget))
+		} else {
+			host.Log("ok", fmt.Sprintf("Página: %s · %d temas · %d ejemplos de código · ~%d tok (ctx %d)", page.URL, len(page.Topics), len(page.Examples), pageTok, budget))
+		}
+		host.Log("system", "Tip: escribe 'dime los temas que aborda', /web temas, o /web ejemplos para ver los códigos.")
+		return core.PromptResult{
+			Matched:      true,
+			UserPrompt:   fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, formatted),
+			ForceNoTools: true,
+		}
+
+	case !strings.HasPrefix(prompt, "/"):
+		if targetURL, question, ok := extractDirectURLIntent(prompt); ok {
+			host.SetStatus("Leyendo página...")
+			page, err := websearch.FetchURL(ctx, targetURL, webFetchChars)
+			if err != nil {
+				return core.PromptResult{Matched: true, Abort: true, Err: fmt.Errorf("error leyendo la página: %w (no se usó el modelo para evitar inventar)", err)}
+			}
+			host.SetLastWebPage(&page)
+			formatted := websearch.FormatPageForPromptBudgetWithInstructions(page, webPromptChars, hub.Config.Prompts.WebInstructions)
+			pageTok := estimateTokens(formatted)
+			host.LogEvent("WEB_FETCH", fmt.Sprintf("auto url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, budget, len(page.Topics), len(page.Examples)))
+			host.AddTokens(slot, pageTok)
+			if page.Title != "" {
+				host.Log("ok", fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos · lectura auto (~%d tok)", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok))
+			} else {
+				host.Log("ok", fmt.Sprintf("Página: %s · %d temas · %d ejemplos · lectura auto (~%d tok)", page.URL, len(page.Topics), len(page.Examples), pageTok))
+			}
+			host.Log("system", "Tip: escribe 'dime los temas que aborda', /web temas, /web ejemplos o /web guardar <#>.")
+			return core.PromptResult{
+				Matched:      true,
+				UserPrompt:   fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, formatted),
+				ForceNoTools: true,
+			}
+		}
+		if webSnap := host.LastWebPage(); webSnap != nil && hasWebFollowUpIntent(prompt) {
+			return core.PromptResult{
+				Matched:      true,
+				UserPrompt:   prompt + formatActiveWebReference(*webSnap),
+				ForceNoTools: true,
+			}
+		}
+	}
+	return core.PromptResult{}
+}
+
+func extractDirectURLIntent(prompt string) (targetURL, question string, ok bool) {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" {
+		return "", "", false
+	}
+	loc := reInlineHTTPURL.FindStringIndex(trimmed)
+	if loc == nil {
+		return "", "", false
+	}
+	rawURL := strings.TrimRight(trimmed[loc[0]:loc[1]], ".,;:!?)>]\"'")
+	if rawURL == "" {
+		return "", "", false
+	}
+	isBareURL := rawURL == strings.TrimRight(trimmed, ".,;:!?)>]\"'")
+	lower := strings.ToLower(trimmed)
+	hasVerb := false
+	for _, v := range urlIntentVerbs {
+		if strings.HasPrefix(lower, v) {
+			hasVerb = true
+			break
+		}
+	}
+	if !isBareURL && !hasVerb {
+		return "", "", false
+	}
+	extra := strings.TrimSpace(trimmed[:loc[0]] + " " + trimmed[loc[1]:])
+	if isBareURL || extra == "" {
+		extra = "Resume los datos principales de esta página en español."
+	}
+	return rawURL, extra, true
+}
+
+func formatActiveWebReference(page websearch.PageContent) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\n[REFERENCIA ACTIVA DE LA PÁGINA CARGADA: %s", page.URL)
+	if page.Title != "" {
+		fmt.Fprintf(&b, " (%s)", page.Title)
+	}
+	b.WriteString("]\n")
+	if len(page.Topics) > 0 {
+		b.WriteString("Temas/Secciones exactas:\n")
+		for i, t := range page.Topics {
+			fmt.Fprintf(&b, "  %d. %s\n", i+1, t)
+		}
+	}
+	if len(page.Examples) > 0 {
+		b.WriteString("Ejemplos de código exactos encontrados:\n")
+		for _, ex := range page.Examples {
+			fmt.Fprintf(&b, "  [Ejemplo %d] Sección: %s (%s)\n```%s\n%s\n```\n", ex.Index, ex.Section, ex.Lang, ex.Lang, ex.Code)
+		}
+		b.WriteString("Nota: Si el usuario pide guardar alguno, indícale el comando exacto: /web guardar <número> [nombre_archivo]")
+	}
+	return b.String()
+}
+
+func hasWebFollowUpIntent(prompt string) bool {
+	lower := strings.ToLower(strings.TrimSpace(prompt))
+	if lower == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"tema", "secciones", "seccion", "sección", "apartado",
+		"ejemplo", "codigo", "código", "cita", "citar",
+		"aborda", "enumera", "lista", "guarda", "guardar",
+		"pagina", "página", "articulo", "artículo", "wikipedia", "web", "fuente", "enlace",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 type searchWebArgs struct {

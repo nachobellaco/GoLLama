@@ -55,16 +55,52 @@ func (h *Hub) Embedder() memory.Embedder {
 	return &hubEmbedAdapter{client: h.EmbedClient, model: h.Config.EmbedModel}
 }
 
+// ClientForRole selecciona el cliente llama-server adecuado (M1/M2) con respaldo automático a M1.
+func (h *Hub) ClientForRole(ctx context.Context, role string, onWarn func(string)) (*llama.Client, string, string) {
+	if h == nil || h.Config == nil || h.PrimaryClient == nil {
+		return nil, "", "M1"
+	}
+	targetURL := h.Config.ResolveProfileURL(role)
+	if targetURL == h.PrimaryClient.BaseURL() {
+		return h.PrimaryClient, targetURL, "M1"
+	}
+	candidate := h.CodeClient
+	if candidate == nil || candidate.BaseURL() != targetURL {
+		candidate = llama.NewClient(targetURL, h.Config.APIKey)
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	err := candidate.Health(pingCtx)
+	cancel()
+	if err != nil {
+		if onWarn != nil {
+			onWarn("Multi-modelo: " + targetURL + " no responde; respaldo automático a M1 (" + h.PrimaryClient.BaseURL() + ")")
+		}
+		return h.PrimaryClient, h.PrimaryClient.BaseURL(), "M1"
+	}
+	return candidate, targetURL, "M2"
+}
+
+// FormatTruthBlock consulta la memoria de Verdad según el rol y las notas previas encontradas.
+func (h *Hub) FormatTruthBlock(role, query, notesBlock string, limit int) string {
+	if h == nil || h.Truth == nil {
+		return ""
+	}
+	return h.Truth.FormatContextBlock(role, query, strings.TrimSpace(notesBlock) != "", limit)
+}
+
 // UIHost es el contrato que la interfaz exporta hacia las herramientas desacopladas.
 // Permite registrar logs, eventos, consumo de tokens, confirmaciones [S/N], tareas en segundo plano,
-// paneles y caché compartida de web sin acoplar ninguna herramienta a tui.go.
+// paneles, caché compartida de web y disparadores de UI sin acoplar ninguna herramienta a tui.go.
 type UIHost interface {
 	Log(level string, text string)
 	LogEvent(tag string, detail string)
 	AddTokens(slot string, tokens int)
 	Confirm(ctx context.Context, title, body, yesLabel, noLabel string) bool
 	RunAsync(label string, fn func(ctx context.Context)) bool
+	SetStatus(text string)
 	OpenPanel(name string)
+	RefreshPanel(name string)
+	TriggerUI(action, arg string)
 	EffectiveBudget(slot string) int
 	ActiveSlot() string
 	LastSearchResults() []websearch.Result
@@ -92,6 +128,21 @@ type ToolModule interface {
 	LLMTools() []llama.Tool
 	HandleCommand(ctx context.Context, host UIHost, hub *Hub, prompt string) (handled bool, err error)
 	ExecuteToolCall(ctx context.Context, host UIHost, hub *Hub, call llama.ToolCall) (handled bool, output string, err error)
+}
+
+// PromptResult contiene el resultado de un módulo que preprocesa prompts antes de enviarlos al LLM.
+type PromptResult struct {
+	Matched      bool
+	Abort        bool
+	UserPrompt   string
+	ForceNoTools bool
+	Err          error
+}
+
+// PromptModule es una interfaz opcional para módulos que transforman prompts de chat
+// (por ejemplo /buscar, /web <url>, detección directa de URLs o /archivo <ruta>).
+type PromptModule interface {
+	PreparePrompt(ctx context.Context, host UIHost, hub *Hub, prompt string, budget int) PromptResult
 }
 
 // Registry almacena los módulos de herramientas conectados al núcleo.
@@ -199,4 +250,19 @@ func (r *Registry) DispatchToolCall(ctx context.Context, host UIHost, hub *Hub, 
 		}
 	}
 	return false, "", nil
+}
+
+// PreparePrompt delega el preprocesamiento de prompts a módulos que implementan PromptModule.
+func (r *Registry) PreparePrompt(ctx context.Context, host UIHost, hub *Hub, prompt string, budget int) PromptResult {
+	if r == nil {
+		return PromptResult{}
+	}
+	for _, mod := range r.Modules() {
+		if pm, ok := mod.(PromptModule); ok {
+			if res := pm.PreparePrompt(ctx, host, hub, prompt, budget); res.Matched {
+				return res
+			}
+		}
+	}
+	return PromptResult{}
 }

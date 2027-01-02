@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -1530,110 +1529,6 @@ func (a *app) handleSubmit(prompt string) {
 		a.checkPortsAsync()
 		return
 
-	case prompt == "/sandbox" || prompt == "/sandbox ver":
-		a.refreshSandboxScripts()
-		a.sandboxEnvMode = false
-		a.improvePromptMode = false
-		a.panelScroll = 0
-		a.panel = panelSandbox
-		return
-
-	case prompt == "/sandbox env" || prompt == "/sandbox entorno":
-		a.sandboxEnvMode = true
-		a.improvePromptMode = false
-		a.panelScroll = 0
-		a.panel = panelSandbox
-		return
-
-	case strings.HasPrefix(prompt, "/sandbox py "):
-		parts := strings.Fields(strings.TrimPrefix(prompt, "/sandbox py "))
-		if len(parts) == 0 {
-			a.addLog(msgWarn, "Uso: /sandbox py venv | install <pkg> | list | freeze")
-			return
-		}
-		op := strings.ToLower(parts[0])
-		arg := ""
-		if len(parts) > 1 {
-			arg = parts[1]
-		}
-		if op == "install" && arg == "" {
-			a.addLog(msgWarn, "Uso: /sandbox py install <paquete>  Ej: /sandbox py install colorama")
-			return
-		}
-		a.startSandboxEnvAction("py", op, arg)
-		return
-
-	case strings.HasPrefix(prompt, "/sandbox go "):
-		parts := strings.Fields(strings.TrimPrefix(prompt, "/sandbox go "))
-		if len(parts) == 0 {
-			a.addLog(msgWarn, "Uso: /sandbox go init [modulo] | get <modulo> | tidy | vet | test | build")
-			return
-		}
-		op := strings.ToLower(parts[0])
-		arg := ""
-		if len(parts) > 1 {
-			arg = parts[1]
-		}
-		if op == "get" && arg == "" {
-			a.addLog(msgWarn, "Uso: /sandbox go get <modulo>  Ej: /sandbox go get github.com/fatih/color")
-			return
-		}
-		a.startSandboxEnvAction("go", op, arg)
-		return
-
-	case strings.HasPrefix(prompt, "/sandbox revisar "):
-		target, instr := parsePathAndInstruction(strings.TrimPrefix(prompt, "/sandbox revisar "))
-		a.startSandboxReviewOrImprove(target, false, instr)
-		return
-
-	case strings.HasPrefix(prompt, "/sandbox mejorar "):
-		target, instr := parsePathAndInstruction(strings.TrimPrefix(prompt, "/sandbox mejorar "))
-		a.startSandboxReviewOrImprove(target, true, instr)
-		return
-
-	case strings.HasPrefix(prompt, "/sandbox deshacer "):
-		target := strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox deshacer "))
-		a.handleSandboxUndo(target)
-		return
-
-	case strings.HasPrefix(prompt, "/sandbox "):
-		a.handleSandboxCommand(strings.TrimSpace(strings.TrimPrefix(prompt, "/sandbox ")))
-		return
-
-	case prompt == "/plan":
-		a.reloadPlan()
-		a.panel = panelPlan
-		return
-
-	case prompt == "/plan limpiar" || prompt == "/plan clear" || prompt == "/plan borrar":
-		if a.planStore != nil {
-			_ = a.planStore.Clear()
-		}
-		a.cachedPlan = nil
-		a.logEvent("PLAN_CLEAR", "plan actual eliminado")
-		a.addLog(msgOK, "Plan actual eliminado.")
-		return
-
-	case strings.HasPrefix(prompt, "/plan "):
-		if a.busy {
-			a.addLog(msgWarn, "Espera a que termine la tarea actual o pulsa Ctrl+C.")
-			return
-		}
-		goal := strings.TrimSpace(strings.TrimPrefix(prompt, "/plan "))
-		a.panel = panelNone
-		a.startPlanCreation(goal)
-		return
-
-	case prompt == "/ejecutar" || strings.HasPrefix(prompt, "/ejecutar "):
-		if a.busy {
-			a.addLog(msgWarn, "Ya hay una ejecución en curso. Pulsa Ctrl+C para cancelarla.")
-			return
-		}
-		rawArgs := strings.TrimSpace(strings.TrimPrefix(prompt, "/ejecutar"))
-		a.panel = panelNone
-		a.startExecutionLoop(rawArgs)
-		return
-
 	case prompt == "/perfil":
 		a.addLog(msgSystem, a.profileSummaryLine())
 		return
@@ -1649,48 +1544,6 @@ func (a *app) handleSubmit(prompt string) {
 
 	case prompt == "/models":
 		a.listModelsAsync()
-		return
-
-	case prompt == "/verdad" || prompt == "/verdades":
-		a.handleTruthCommand("")
-		return
-
-	case strings.HasPrefix(prompt, "/verdad ") || strings.HasPrefix(prompt, "/verdades "):
-		raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/verdad "), "/verdades "))
-		a.handleTruthCommand(raw)
-		return
-
-	case prompt == "/auditar" || strings.HasPrefix(prompt, "/auditar "):
-		a.startAuditScript(strings.TrimSpace(strings.TrimPrefix(prompt, "/auditar")))
-		return
-
-	case strings.HasPrefix(prompt, "/guardar ") || strings.HasPrefix(prompt, "/guardar_archivo ") || strings.HasPrefix(prompt, "/guardar_script "):
-		arg := strings.TrimSpace(prompt)
-		if strings.HasPrefix(arg, "/guardar ") {
-			arg = strings.TrimSpace(strings.TrimPrefix(arg, "/guardar "))
-		} else if strings.HasPrefix(arg, "/guardar_archivo ") {
-			arg = "archivo " + strings.TrimSpace(strings.TrimPrefix(arg, "/guardar_archivo "))
-		} else {
-			arg = "script " + strings.TrimSpace(strings.TrimPrefix(arg, "/guardar_script "))
-		}
-		if arg == "" {
-			a.addLog(msgWarn, "Uso: /guardar <nota> · /guardar archivo <ruta> · /guardar script <nombre> · /guardar lua")
-			return
-		}
-		a.startManualNoteSave(arg)
-		return
-
-	case prompt == "/guardar":
-		a.addLog(msgSystem, "Uso en TUI:\n  /guardar <nota o regla>\n  /guardar archivo <ruta> (o /guardar script <nombre>)\n  /guardar lua (guarda plantilla Lua avanzada en memoria y sandbox)\n  /guardar importar <data/errors_memory.json>\n  (Pide confirmación antes de guardar en disco)")
-		return
-
-	case strings.HasPrefix(prompt, "/memoria importar ") || strings.HasPrefix(prompt, "/memoria import "):
-		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(prompt, "/memoria importar "), "/memoria import "))
-		a.startManualNoteSave("importar " + target)
-		return
-
-	case prompt == "/archivo" || prompt == "/leer" || prompt == "/file" || prompt == "/resumir" || prompt == "/resume":
-		a.addLog(msgSystem, "Uso: /archivo <ruta> [orden]  (alias: /leer, /file, /resumir, /resume)")
 		return
 	}
 
@@ -1774,429 +1627,6 @@ func (a *app) showSandboxStatus() {
 	}
 	a.addLog(msgSystem, fmt.Sprintf("Sandbox [%s] · carpeta: %s · ext: %s · timeout %ds · máx %d bucles · sleep %ds",
 		state, dirDisplay, strings.Join(a.cfg.SandboxAllowedExt, ","), a.cfg.SandboxTimeoutSec, a.cfg.AgentMaxLoops, a.cfg.AgentSleepSec))
-}
-
-func (a *app) handleSandboxCommand(arg string) {
-	lower := strings.ToLower(strings.TrimSpace(arg))
-	switch lower {
-	case "off", "no", "false", "0", "desactivar":
-		a.cfg.SandboxEnabled = false
-		a.logEvent("SANDBOX_TOGGLE", "OFF")
-		a.addLog(msgOK, "Sandbox DESACTIVADO. No se ejecutarán scripts.")
-		return
-	case "on", "si", "sí", "true", "1", "activar":
-		resolved, err := sandbox.ResolveSafeRoot(a.cfg.SandboxDir)
-		if err != nil {
-			a.logEvent("SANDBOX_ERROR", err.Error())
-			a.addLog(msgError, fmt.Sprintf("No se pudo activar sandbox: %v", err))
-			return
-		}
-		a.cfg.SandboxDir = resolved
-		a.cfg.SandboxEnabled = true
-		a.logEvent("SANDBOX_TOGGLE", fmt.Sprintf("ON dir=%s", resolved))
-		a.addLog(msgOK, fmt.Sprintf("Sandbox ACTIVADO en %s", resolved))
-		return
-	}
-	rawPath, _ := parsePathAndInstruction(arg)
-	resolved, err := sandbox.ResolveSafeRoot(rawPath)
-	if err != nil {
-		a.logEvent("SANDBOX_ERROR", err.Error())
-		a.addLog(msgError, fmt.Sprintf("Ruta segura inválida: %v", err))
-		return
-	}
-	a.cfg.SandboxDir = resolved
-	a.cfg.SandboxEnabled = true
-	a.logEvent("SANDBOX_DIR", fmt.Sprintf("ON dir=%s", resolved))
-	a.addLog(msgOK, fmt.Sprintf("Ruta segura activada: %s", resolved))
-}
-
-const advancedLuaTemplate = `-- ============================================================================
--- PLANTILLA LUA AVANZADA PARA GOLLAMA (SANDBOX, TESTS Y PRODUCCIÓN)
--- ============================================================================
--- 1. Manejo seguro de errores con pcall / xpcall y debug.traceback.
--- 2. Sistema de pruebas unitarias con aserciones [OK] y [FAIL] auditables.
--- 3. Programación Orientada a Objetos (metatablas, __index y constructores).
--- 4. Manipulación robusta de strings, patrones (%d, %a, etc.) y tablas.
--- 5. Manejo seguro de archivos y persistencia sin fugas de descriptores.
--- ============================================================================
-
-local M = {}
-
--- ----------------------------------------------------------------------------
--- 1. Mini-Framework de Pruebas Unitarias y Aserciones
--- ----------------------------------------------------------------------------
-local TestRunner = {
-    passed = 0,
-    failed = 0,
-    cases = {}
-}
-
-function TestRunner:assert(cond, desc)
-    if cond then
-        self.passed = self.passed + 1
-        print(string.format("[OK] %s", desc))
-        table.insert(self.cases, { status = "OK", desc = desc })
-        return true
-    else
-        self.failed = self.failed + 1
-        print(string.format("[FAIL] %s", desc))
-        table.insert(self.cases, { status = "FAIL", desc = desc })
-        return false
-    end
-end
-
-function TestRunner:assertEqual(actual, expected, desc)
-    local ok = (actual == expected)
-    local fullDesc = string.format("%s (esperado: %s, obtenido: %s)", desc, tostring(expected), tostring(actual))
-    return self:assert(ok, fullDesc)
-end
-
-function TestRunner:summary()
-    local total = self.passed + self.failed
-    print(string.format("\nCasos: %d OK · %d FALLOS · 0 omitidos (total %d, exit=%d)",
-        self.passed, self.failed, total, (self.failed == 0 and 0 or 1)))
-    return self.failed == 0
-end
-
--- ----------------------------------------------------------------------------
--- 2. Ejecución Protegida contra Errores (pcall / xpcall)
--- ----------------------------------------------------------------------------
-function M.safeCall(fn, ...)
-    local args = { ... }
-    local status, result = xpcall(function()
-        return fn(table.unpack(args))
-    end, function(err)
-        return debug.traceback(tostring(err), 2)
-    end)
-    return status, result
-end
-
--- ----------------------------------------------------------------------------
--- 3. Clase / Objeto Base con Metatablas (POO en Lua)
--- ----------------------------------------------------------------------------
-local Entidad = {}
-Entidad.__index = Entidad
-
-function Entidad:new(id, nombre, atributos)
-    local self = setmetatable({}, Entidad)
-    self.id = id or "sin-id"
-    self.nombre = nombre or "anónimo"
-    self.atributos = atributos or {}
-    self.activo = true
-    return self
-end
-
-function Entidad:actualizarAtributo(clave, valor)
-    if type(clave) ~= "string" or clave == "" then
-        error("La clave de atributo debe ser una cadena no vacía")
-    end
-    self.atributos[clave] = valor
-    return true
-end
-
-function Entidad:obtener(clave, default)
-    local v = self.atributos[clave]
-    if v == nil then return default end
-    return v
-end
-
-M.Entidad = Entidad
-
--- ----------------------------------------------------------------------------
--- 4. Utilidades de Strings y Patrones Lua
--- ----------------------------------------------------------------------------
-function M.extraerNumeros(texto)
-    local nums = {}
-    for num in string.gmatch(texto, "%d+") do
-        table.insert(nums, tonumber(num))
-    end
-    return nums
-end
-
-function M.limpiarEspacios(texto)
-    return (string.gsub(texto, "^%s*(.-)%s*$", "%1"))
-end
-
--- ----------------------------------------------------------------------------
--- 5. Suite de Pruebas Automáticas Ejecutable
--- ----------------------------------------------------------------------------
-function M.ejecutarPruebas()
-    print("=== INICIANDO PRUEBAS LUA (AUDITORÍA GOLLAMA) ===")
-    
-    -- Caso 1: Creación de Entidad y lectura de atributos
-    local e = Entidad:new("ent-01", "Servidor Web", { puerto = 8080 })
-    TestRunner:assertEqual(e.nombre, "Servidor Web", "Nombre de entidad correcto")
-    TestRunner:assertEqual(e:obtener("puerto"), 8080, "Atributo numérico recuperado")
-    
-    -- Caso 2: Manejo de errores protegidos con pcall
-    local okError, _ = M.safeCall(function()
-        e:actualizarAtributo("", 123)
-    end)
-    TestRunner:assert(not okError, "Error controlado ante clave de atributo vacía")
-    
-    -- Caso 3: Patrones y extracción de números
-    local lista = M.extraerNumeros("puerto 8080 y 8082 activos")
-    TestRunner:assertEqual(#lista, 2, "Extracción de 2 números mediante patrones")
-    TestRunner:assertEqual(lista[1], 8080, "Primer número extraído es 8080")
-    
-    -- Caso 4: Limpieza de espacios
-    local limpio = M.limpiarEspacios("   hola mundo   ")
-    TestRunner:assertEqual(limpio, "hola mundo", "Trim de espacios en string")
-    
-    return TestRunner:summary()
-end
-
--- Ejecutar automáticamente si se invoca como script principal
-if arg and arg[0] then
-    local exito = M.ejecutarPruebas()
-    if not exito then
-        os.exit(1)
-    end
-end
-
-return M
-`
-
-func (a *app) resolvePotentialFilePath(rawPath string) (string, bool) {
-	raw := expandHomePath(strings.TrimSpace(rawPath))
-	if raw == "" {
-		return "", false
-	}
-	candidates := []string{
-		raw,
-		filepath.Join(a.cfg.SandboxDir, raw),
-		filepath.Join("sandbox", raw),
-		filepath.Join(a.cfg.DataDir, raw),
-	}
-	for _, c := range candidates {
-		info, err := os.Stat(c)
-		if err == nil && !info.IsDir() {
-			return c, true
-		}
-	}
-	return raw, false
-}
-
-func extractTitleFromCode(code, filename, ctxName string) string {
-	lines := strings.Split(code, "\n")
-	for i := 0; i < len(lines) && i < 15; i++ {
-		line := strings.TrimSpace(lines[i])
-		if line == "" {
-			continue
-		}
-		for _, prefix := range []string{"--", "//", "#", "/*", "*"} {
-			if strings.HasPrefix(line, prefix) {
-				clean := strings.TrimSpace(strings.TrimPrefix(line, prefix))
-				clean = strings.Trim(clean, "-=*# ")
-				if len(clean) >= 4 {
-					if len(clean) > 80 {
-						clean = clean[:77] + "..."
-					}
-					return clean
-				}
-			}
-		}
-	}
-	return fmt.Sprintf("Script %s (%s)", filename, ctxName)
-}
-
-func previewSnippet(text string, maxRunes int) string {
-	runes := []rune(text)
-	if len(runes) <= maxRunes {
-		return text
-	}
-	return string(runes[:maxRunes]) + "\n... (contenido restante disponible en memoria) ..."
-}
-
-func (a *app) startManualNoteSave(rawArg string) {
-	if a.busy {
-		a.addLog(msgWarn, "Espera a que termine la operación actual.")
-		return
-	}
-	a.busy = true
-	a.busyStatus = "Confirmando nota..."
-	workCtx, cancel := context.WithCancel(a.ctx)
-	a.taskCancel = cancel
-	go func() {
-		defer cancel()
-
-		arg := strings.TrimSpace(rawArg)
-
-		// 1. Caso: Importación de archivo JSON o exportación
-		if strings.HasPrefix(arg, "importar ") || strings.HasPrefix(arg, "import ") {
-			srcPath := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(arg, "importar "), "import "))
-			if srcPath == "" {
-				srcPath = filepath.Join(a.cfg.DataDir, "errors_memory.json")
-			}
-			resolved := expandHomePath(srcPath)
-			if !filepath.IsAbs(resolved) {
-				if _, err := os.Stat(resolved); err != nil {
-					candidate := filepath.Join(a.cfg.DataDir, resolved)
-					if _, errC := os.Stat(candidate); errC == nil {
-						resolved = candidate
-					}
-				}
-			}
-			if strings.HasSuffix(strings.ToLower(resolved), ".json") {
-				imp, upd, err := a.mem.ImportJSON(resolved)
-				if err != nil {
-					a.emitLog(msgError, fmt.Sprintf("Error importando JSON %s: %v", resolved, err))
-				} else {
-					a.emitLog(msgOK, fmt.Sprintf("Memoria actualizada desde %s: %d importadas, %d actualizadas.", filepath.Base(resolved), imp, upd))
-				}
-			} else if a.truth != nil {
-				imp, upd, skip, err := a.truth.ImportFromText(resolved)
-				if err != nil {
-					a.emitLog(msgError, fmt.Sprintf("Error importando texto %s: %v", resolved, err))
-				} else {
-					a.emitLog(msgOK, fmt.Sprintf("Verdad actualizada desde %s: %d nuevas, %d actualizadas, %d omitidas.", filepath.Base(resolved), imp, upd, skip))
-				}
-			} else {
-				a.emitLog(msgWarn, "Formato no reconocido. Usa un archivo .json de memoria o .txt de Verdad.")
-			}
-			a.emit(uiEvent{kind: evDone})
-			return
-		}
-
-		// 2. Caso: Plantilla Lua Avanzada incorporada (/guardar lua)
-		lower := strings.ToLower(arg)
-		if lower == "lua" || lower == "plantilla lua" || lower == "plantilla" || lower == "template lua" {
-			targetFile := filepath.Join(a.cfg.SandboxDir, "plantilla.lua")
-			_ = os.MkdirAll(a.cfg.SandboxDir, 0o755)
-			_ = os.WriteFile(targetFile, []byte(advancedLuaTemplate), 0o644)
-
-			title := "PLANTILLA LUA AVANZADA: Manejo Seguro con pcall, Asserts [OK]/[FAIL] y Patrones"
-			preview := fmt.Sprintf("Plantilla Lua Avanzada para sandbox y pruebas automáticas.\nArchivo generado: %s\n\nVista previa:\n%s",
-				targetFile, previewSnippet(advancedLuaTemplate, 180))
-			ok := a.askConfirm(workCtx, "Guardar plantilla Lua en memoria", preview, "S: Guardar", "N: Cancelar")
-			if ok {
-				tags := []string{"lua", "plantilla", "sandbox", "pcall", "assert", "avanzado"}
-				saved, err := a.mem.Save("lua", title, advancedLuaTemplate, tags)
-				if err != nil {
-					a.emit(uiEvent{kind: evDone, err: err})
-					return
-				}
-				a.logEvent("MEMORY_SAVE", fmt.Sprintf("lua_template id=%s", saved.ID))
-				a.emitLog(msgOK, fmt.Sprintf("Plantilla Lua guardada en memoria (%s) y disponible en %s.", saved.ID, targetFile))
-			} else {
-				a.emitLog(msgSystem, fmt.Sprintf("Guardado cancelado. El archivo sigue listo en %s.", targetFile))
-			}
-			a.emit(uiEvent{kind: evDone})
-			return
-		}
-
-		// 3. Caso: Archivo / script en disco
-		isExplicitFile := false
-		filePath := arg
-		if strings.HasPrefix(arg, "archivo ") {
-			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "archivo "))
-			isExplicitFile = true
-		} else if strings.HasPrefix(arg, "file ") {
-			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "file "))
-			isExplicitFile = true
-		} else if strings.HasPrefix(arg, "script ") {
-			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "script "))
-			isExplicitFile = true
-		} else if strings.HasPrefix(arg, "sandbox ") {
-			filePath = strings.TrimSpace(strings.TrimPrefix(arg, "sandbox "))
-			isExplicitFile = true
-		}
-
-		cleanPath, isFileFound := a.resolvePotentialFilePath(filePath)
-		if isExplicitFile || isFileFound {
-			if !isFileFound {
-				a.emitLog(msgError, fmt.Sprintf("No se encontró el archivo: %s", filePath))
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-			content, _, _, err := readLocalTextFile(cleanPath, 256*1024)
-			if err != nil {
-				a.emitLog(msgError, fmt.Sprintf("No se pudo leer %s: %v", cleanPath, err))
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-			baseName := filepath.Base(cleanPath)
-			ext := strings.ToLower(filepath.Ext(cleanPath))
-			ctxName := strings.TrimPrefix(ext, ".")
-			if ctxName == "" {
-				ctxName = "archivo"
-			}
-			title := extractTitleFromCode(content, baseName, ctxName)
-			preview := fmt.Sprintf("Guardar archivo %s en memoria:\nContexto: %s\nBytes: %d\n\nVista previa:\n%s",
-				baseName, ctxName, len(content), previewSnippet(content, 180))
-			ok := a.askConfirm(workCtx, fmt.Sprintf("Guardar %s en memoria", baseName), preview, "S: Guardar", "N: Cancelar")
-			if ok {
-				tags := []string{ctxName, "archivo", baseName, "plantilla"}
-				saved, err := a.mem.Save(ctxName, title, content, tags)
-				if err != nil {
-					a.emit(uiEvent{kind: evDone, err: err})
-					return
-				}
-				a.logEvent("MEMORY_SAVE", fmt.Sprintf("file id=%s file=%s", saved.ID, baseName))
-				a.emitLog(msgOK, fmt.Sprintf("Archivo guardado en memoria (%s): %s (%d bytes).", saved.ID, baseName, len(content)))
-			} else {
-				a.emitLog(msgSystem, "Guardado cancelado.")
-			}
-			a.emit(uiEvent{kind: evDone})
-			return
-		}
-
-		// 4. Caso general: Nota de texto plano
-		ok := a.askConfirm(workCtx, "Guardar nota en memoria", arg, "S: Guardar", "N: Cancelar")
-		if ok {
-			saved, err := a.mem.Save("nota", arg, arg, []string{"nota"})
-			if err != nil {
-				a.emit(uiEvent{kind: evDone, err: err})
-				return
-			}
-			a.logEvent("MEMORY_SAVE", fmt.Sprintf("nota id=%s", saved.ID))
-			a.emitLog(msgOK, fmt.Sprintf("Guardado en memoria (%s).", saved.ID))
-		} else {
-			a.emitLog(msgSystem, "Guardado cancelado.")
-		}
-		a.emit(uiEvent{kind: evDone})
-	}()
-}
-
-func formatActiveWebReference(page websearch.PageContent) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n[REFERENCIA ACTIVA DE LA PÁGINA CARGADA: %s", page.URL)
-	if page.Title != "" {
-		fmt.Fprintf(&b, " (%s)", page.Title)
-	}
-	b.WriteString("]\n")
-	if len(page.Topics) > 0 {
-		b.WriteString("Temas/Secciones exactas:\n")
-		for i, t := range page.Topics {
-			fmt.Fprintf(&b, "  %d. %s\n", i+1, t)
-		}
-	}
-	if len(page.Examples) > 0 {
-		b.WriteString("Ejemplos de código exactos encontrados:\n")
-		for _, ex := range page.Examples {
-			fmt.Fprintf(&b, "  [Ejemplo %d] Sección: %s (%s)\n```%s\n%s\n```\n", ex.Index, ex.Section, ex.Lang, ex.Lang, ex.Code)
-		}
-		b.WriteString("Nota: Si el usuario pide guardar alguno, indícale el comando exacto: /web guardar <número> [nombre_archivo]")
-	}
-	return b.String()
-}
-
-func hasWebFollowUpIntent(prompt string) bool {
-	lower := strings.ToLower(strings.TrimSpace(prompt))
-	if lower == "" {
-		return false
-	}
-	for _, kw := range []string{
-		"tema", "secciones", "seccion", "sección", "apartado",
-		"ejemplo", "codigo", "código", "cita", "citar",
-		"aborda", "enumera", "lista", "guarda", "guardar",
-		"pagina", "página", "articulo", "artículo", "wikipedia", "web", "fuente", "enlace",
-	} {
-		if strings.Contains(lower, kw) {
-			return true
-		}
-	}
-	return false
 }
 
 func (a *app) checkPortsAsync() {
@@ -2284,12 +1714,6 @@ func (a *app) startChatTurn(prompt string) {
 	active := a.cfg.ActiveProfile()
 	cfgSnapshot := cloneConfig(a.cfg)
 	historySnap := append([]llama.Message(nil), a.history...)
-	searchSnap := append([]websearch.Result(nil), a.lastSearchResults...)
-	var webSnap *websearch.PageContent
-	if a.lastWebPage != nil {
-		cp := *a.lastWebPage
-		webSnap = &cp
-	}
 
 	activeSlot := a.activeModelSlot()
 	slotMC := a.ctxForSlot(activeSlot)
@@ -2325,150 +1749,15 @@ func (a *app) startChatTurn(prompt string) {
 		if !initialServerKnown && a.router != nil && a.router.primary != nil && activeSlot == "M1" {
 			effectiveBudget = resolveBudgetForClient(a.router.primary, "M1")
 		}
-		webFetchChars, webPromptChars := computeWebCharBudgets(effectiveBudget, active.MaxTokens)
-
-		switch {
-		case strings.HasPrefix(prompt, "/buscar "):
-			query := strings.TrimSpace(strings.TrimPrefix(prompt, "/buscar "))
-			if query == "" {
-				a.emitLog(msgWarn, "Uso: /buscar <consulta>")
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-			a.emit(uiEvent{kind: evStatus, status: "Buscando en web..."})
-			results, err := websearch.Search(workCtx, query, cfgSnapshot.WebMaxResults)
-			if err != nil {
-				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error en búsqueda web: %w", err)})
-				return
-			}
-			if len(results) == 0 {
-				a.emitLog(msgSystem, "No se encontraron resultados.")
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-			a.emit(uiEvent{kind: evSetSearchResults, searchResults: results})
-			formatted := websearch.FormatResultsForPrompt(query, results)
-			searchTok := estimateTokens(formatted)
-			var src strings.Builder
-			fmt.Fprintf(&src, "Fuentes (%d) · herramienta /buscar (~%d tok):", len(results), searchTok)
-			for i, r := range results {
-				fmt.Fprintf(&src, "\n  %d. %s — %s", i+1, r.Title, r.URL)
-			}
-			src.WriteString("\n  Tip: usa /web 1 [pregunta] para abrir y preguntar sobre cualquiera de estos enlaces.")
-			a.logEvent("WEB_SEARCH", fmt.Sprintf("q=%q res=%d tok~%d", query, len(results), searchTok))
-			a.emit(uiEvent{kind: evAddTokens, tokens: searchTok})
-			a.emitLog(msgSystem, src.String())
-			userPrompt = fmt.Sprintf("Pregunta del usuario: %s\n\n%s", query, formatted)
-			forceNoTools = true
-
-		case prompt == "/web" || strings.HasPrefix(prompt, "/web "):
-			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web"))
-			parts := strings.SplitN(rest, " ", 2)
-			rawTarget := strings.TrimSpace(parts[0])
-			targetURL := rawTarget
-			question := "Explica este artículo de forma clara en español, destacando los temas que aborda y los ejemplos de código encontrados."
-			if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
-				question = strings.TrimSpace(parts[1])
-			}
-			// Permitir elegir enlaces por número posicional de /buscar (ej: /web 2, /web #2, /web 2. pregunta).
-			numCandidate := strings.Trim(rawTarget, "#.")
-			if numCandidate != "" {
-				if idx, numErr := strconv.Atoi(numCandidate); numErr == nil {
-					if len(searchSnap) == 0 {
-						a.emitLog(msgWarn, "No hay enlaces de /buscar guardados aún. Ejecuta primero: /buscar <consulta>")
-						a.emit(uiEvent{kind: evDone})
-						return
-					}
-					if idx < 1 || idx > len(searchSnap) {
-						a.emitLog(msgWarn, fmt.Sprintf("Número fuera de rango (%d). Usa un número entre 1 y %d.", idx, len(searchSnap)))
-						a.emit(uiEvent{kind: evDone})
-						return
-					}
-					picked := searchSnap[idx-1]
-					targetURL = picked.URL
-					a.logEvent("WEB_PICK", fmt.Sprintf("idx=%d url=%s", idx, picked.URL))
-					a.emitLog(msgSystem, fmt.Sprintf("Enlace #%d de /buscar: %s — %s", idx, picked.Title, picked.URL))
-				}
-			}
-			a.emit(uiEvent{kind: evStatus, status: "Consultando URL..."})
-			page, err := websearch.FetchURL(workCtx, targetURL, webFetchChars)
-			if err != nil {
-				a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w", err)})
-				return
-			}
-			a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-			formatted := websearch.FormatPageForPromptBudgetWithInstructions(page, webPromptChars, cfgSnapshot.Prompts.WebInstructions)
-			pageTok := estimateTokens(formatted)
-			a.logEvent("WEB_FETCH", fmt.Sprintf("url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, effectiveBudget, len(page.Topics), len(page.Examples)))
-			a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
-			if page.Title != "" {
-				a.emitLog(msgOK, fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos de código · ~%d tok (ctx %d)", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok, effectiveBudget))
-			} else {
-				a.emitLog(msgOK, fmt.Sprintf("Página: %s · %d temas · %d ejemplos de código · ~%d tok (ctx %d)", page.URL, len(page.Topics), len(page.Examples), pageTok, effectiveBudget))
-			}
-			a.emitLog(msgSystem, "Tip: escribe 'dime los temas que aborda', /web temas, o /web ejemplos para ver los códigos.")
-			userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, formatted)
-			forceNoTools = true
-
-		case hasFileCommandPrefix(prompt):
-			rest, isSummarizeAlias := stripFileCommandPrefix(prompt)
-			filePath, instruction := parsePathAndInstruction(rest)
-			if filePath == "" {
-				a.emitLog(msgWarn, "Uso: /archivo <ruta> [orden]")
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-			if instruction == "" {
-				if isSummarizeAlias {
-					instruction = "Resume este archivo de forma clara y concisa en español."
-				} else {
-					instruction = "Resume los puntos principales de este archivo en español."
-				}
-			}
-			fileLimit := min(maxFilePromptChars, webPromptChars+1500)
-			content, totalRunes, truncated, err := readLocalTextFile(filePath, fileLimit)
-			if err != nil {
-				a.emit(uiEvent{kind: evDone, err: err})
-				return
-			}
-			fileTok := estimateTokens(content)
-			a.logEvent("FILE_READ", fmt.Sprintf("file=%s runes=%d trunc=%v tok~%d", filepath.Base(filePath), totalRunes, truncated, fileTok))
-			a.emit(uiEvent{kind: evAddTokens, tokens: fileTok})
-			if truncated {
-				a.emitLog(msgSystem, fmt.Sprintf("Archivo cargado: %s (%d de %d car., truncado · ~%d tok).", filepath.Base(filePath), fileLimit, totalRunes, fileTok))
-			} else {
-				a.emitLog(msgSystem, fmt.Sprintf("Archivo cargado: %s (%d car. · ~%d tok).", filepath.Base(filePath), totalRunes, fileTok))
-			}
-			userPrompt = fmt.Sprintf(
-				"Indicación del usuario: %s\n\nContenido del archivo %q (%s):\n---\n%s\n---\n\nResponde a la indicación del usuario basándote en el contenido del archivo anterior sin inventar datos que no aparezcan.",
-				instruction, filepath.Base(filePath), filePath, content,
-			)
-			forceNoTools = true
-
-		case !strings.HasPrefix(prompt, "/"):
-			if targetURL, question, ok := extractDirectURLIntent(prompt); ok {
-				a.emit(uiEvent{kind: evStatus, status: "Leyendo página..."})
-				page, err := websearch.FetchURL(workCtx, targetURL, webFetchChars)
-				if err != nil {
-					a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error leyendo la página: %w (no se usó el modelo para evitar inventar)", err)})
+		if a.registry != nil {
+			prep := a.registry.PreparePrompt(workCtx, tuiUIHost{app: a}, a.hub, prompt, effectiveBudget)
+			if prep.Matched {
+				if prep.Abort {
+					a.emit(uiEvent{kind: evDone, err: prep.Err})
 					return
 				}
-				a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-				formatted := websearch.FormatPageForPromptBudgetWithInstructions(page, webPromptChars, cfgSnapshot.Prompts.WebInstructions)
-				pageTok := estimateTokens(formatted)
-				a.logEvent("WEB_FETCH", fmt.Sprintf("auto url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, effectiveBudget, len(page.Topics), len(page.Examples)))
-				a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
-				if page.Title != "" {
-					a.emitLog(msgOK, fmt.Sprintf("Página: %s (%s) · %d temas · %d ejemplos · lectura auto (~%d tok)", page.Title, page.URL, len(page.Topics), len(page.Examples), pageTok))
-				} else {
-					a.emitLog(msgOK, fmt.Sprintf("Página: %s · %d temas · %d ejemplos · lectura auto (~%d tok)", page.URL, len(page.Topics), len(page.Examples), pageTok))
-				}
-				a.emitLog(msgSystem, "Tip: escribe 'dime los temas que aborda', /web temas, /web ejemplos o /web guardar <#>.")
-				userPrompt = fmt.Sprintf("Indicación del usuario: %s\n\n%s", question, formatted)
-				forceNoTools = true
-			} else if webSnap != nil && hasWebFollowUpIntent(prompt) {
-				userPrompt = prompt + formatActiveWebReference(*webSnap)
-				forceNoTools = true
+				userPrompt = prep.UserPrompt
+				forceNoTools = prep.ForceNoTools
 			}
 		}
 
@@ -2684,91 +1973,6 @@ func (a *app) startChatTurn(prompt string) {
 			}
 		}
 
-		a.emit(uiEvent{kind: evDone})
-	}()
-}
-
-func (a *app) startPlanCreation(goal string) {
-	if strings.TrimSpace(goal) == "" {
-		a.addLog(msgWarn, "Uso: /plan <objetivo>")
-		return
-	}
-	a.cfg.SetProfile("agente")
-	a.busy = true
-	a.busyStatus = "Organizando plan (agente)..."
-	workCtx, cancel := context.WithCancel(a.ctx)
-	a.taskCancel = cancel
-	cfgSnapshot := cloneConfig(a.cfg)
-	active := a.cfg.ActiveProfile()
-
-	go func() {
-		defer cancel()
-		activeClient, targetLabel := a.router.forRole(workCtx, &cfgSnapshot, "agente", a.emitLog)
-		a.emitLog(msgSystem, fmt.Sprintf("[Planificador agente @ %s] Organizando: %s", shortHostPort(targetLabel), goal))
-		memBlock := a.mem.FormatSystemBlockWithEmbedder(workCtx, a.router.embedder(&cfgSnapshot), goal, 6)
-		memBlock += a.truthContextBlock("agente", goal, memBlock, 4)
-
-		exhaustive := strings.HasPrefix(strings.ToLower(strings.TrimSpace(goal)), "exhaustivo ")
-		cleanGoal := strings.TrimSpace(goal)
-		extraPlanRule := ""
-		if exhaustive {
-			cleanGoal = strings.TrimSpace(goal[len("exhaustivo "):])
-			extraPlanRule = "\n" + cfgSnapshot.Prompts.PlannerExhaustive
-		}
-
-		if lockedScript := planner.ExtractSingleGoalScript(cleanGoal); lockedScript != "" {
-			extraPlanRule += fmt.Sprintf("\nARCHIVO OBLIGATORIO: el usuario pidió EXACTAMENTE '%s'. Usa '%s' en la tercera columna y en los títulos; NO lo renombres ni inventes otro archivo.", lockedScript, lockedScript)
-		}
-
-		sysPrompt := active.SystemText + memBlock + "\n\n" + cfgSnapshot.Prompts.PlannerRules + extraPlanRule
-
-		planMsgs := []llama.Message{
-			{Role: "system", Content: sysPrompt},
-			{Role: "user", Content: cleanGoal},
-		}
-		res, err := activeClient.ChatStream(workCtx, llama.ChatRequest{
-			Model:         active.Model,
-			Messages:      planMsgs,
-			Stream:        true,
-			Temperature:   0.15,
-			TopP:          0.8,
-			MaxTokens:     900,
-			RepeatPenalty: 1.05,
-		}, func(_ string, _ llama.StreamChunk) error {
-			return nil
-		})
-		if err != nil {
-			if workCtx.Err() != nil {
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-			a.emit(uiEvent{kind: evDone, err: fmt.Errorf("error generando plan: %w", err)})
-			return
-		}
-		pTok, gTok, totTok, approx := responseTokenStats(res, planMsgs, nil)
-		tilde := ""
-		if approx {
-			tilde = "~"
-		}
-		a.emit(uiEvent{kind: evAddTokens, tokens: totTok})
-
-		plan := planner.ParseTasksFromLLM(goal, res.Text)
-		if a.planStore != nil {
-			if err := a.planStore.Save(plan); err != nil {
-				a.emitLog(msgWarn, fmt.Sprintf("No se pudo guardar el plan en disco: %v", err))
-			}
-		}
-		a.logEvent("PLAN_CREATE", fmt.Sprintf("tareas=%d tok=%s%d goal=%q", len(plan.Tasks), tilde, totTok, truncateOneLine(goal, 80)))
-		a.emitLog(msgOK, fmt.Sprintf("Plan guardado con %d tareas (ent: %s%d · sal: %s%d · total: %s%d tok). Pulsa [F5 Plan] o [F6 Ejecutar].",
-			len(plan.Tasks), tilde, pTok, tilde, gTok, tilde, totTok))
-		for _, t := range plan.Tasks {
-			sc := ""
-			if t.Script != "" {
-				sc = " · " + t.Script
-			}
-			a.emitLog(msgSystem, fmt.Sprintf("  #%d (%s%s) %s", t.ID, t.Role, sc, t.Title))
-		}
-		a.emit(uiEvent{kind: evReloadPlan})
 		a.emit(uiEvent{kind: evDone})
 	}()
 }
@@ -3781,59 +2985,22 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgMuted, "Barra superior: M1 y M2 llevan su propio CTX real (nomic-embed-text no comparte ventana de chat)."},
 			{ansiFgMuted, "Notas (F7 Memoria) y Verdad (5 MB c/u): los 3 roles (charla, programador, agente) leen notas; si no bastan, consultan Verdad priorizando [PROBADO] y votos útiles según su rol."},
 			{ansiFgMuted, ""},
-			{ansiBold + ansiFgYellow, "WEB Y ARCHIVOS"},
-			{ansiFgWhite, "/buscar <q> -> busca en internet  |  Ej: /buscar euro en dolares"},
-			{ansiFgWhite, "/web <url|#> [preg] -> lee URL o #enlace de /buscar  |  Ej: /web https://es.wikipedia.org/wiki/Python"},
-			{ansiFgWhite, "/archivo <ruta> [orden] -> lee txt  |  Ej: /archivo ./guia.txt resume"},
-			{ansiFgWhite, "/resumir <ruta> -> resumen rápido (/leer /file /resume)  |  Ej: /resumir ./nota.md"},
-			{ansiFgWhite, "lee <url> -> lectura auto en charla  |  Ej: lee https://es.wikipedia.org/wiki/Go"},
-			{ansiFgMuted, ""},
-			{ansiBold + ansiFgYellow, "3 MODELOS, SANDBOX Y PLANIFICACIÓN"},
-			{ansiFgWhite, "/modelos -> abre panel de los 3 modelos  |  Ej: /modelos"},
-			{ansiFgWhite, "/modelos 3 on|off -> activa/apaga los 3  |  Ej: /modelos 3 on"},
-			{ansiFgWhite, "/modelos on|off -> Modelo 2 código (:8082)  |  Ej: /modelos on"},
-			{ansiFgWhite, "/modelos embed on|off -> nomic-embed (:8083)  |  Ej: /modelos embed on"},
-			{ansiFgWhite, "/sandbox <ruta|on|off> -> ruta segura  |  Ej: /sandbox ./sandbox"},
-			{ansiFgWhite, "/plan <obj> -> crea plan en agente  |  Ej: /plan crear calc.py y probar"},
-			{ansiFgWhite, "/plan exhaustivo <obj> -> plan con conteo OK/FALLOS  |  Ej: /plan exhaustivo probar calc.py"},
-			{ansiFgWhite, "/plan | /plan limpiar -> ver o borrar  |  Ej: /plan limpiar"},
-			{ansiFgWhite, "/auditar <script> -> cuenta casos OK/FALLOS (incluso exit=0)  |  Ej: /auditar probar.py"},
-			{ansiFgWhite, "/ejecutar [script] -> bucle + reparación + [S/N]  |  Ej: /ejecutar --pasos 4 probar.py"},
-			{ansiFgMuted, ""},
-			{ansiBold + ansiFgYellow, "HERRAMIENTAS, TOKENS, LOG Y PERFILES"},
-			{ansiFgWhite, "/herramientas -> panel ahorro tokens  |  Ej: /herramientas"},
-			{ansiFgWhite, "/herramientas on|off <1-4|todas>  |  Ej: /herramientas off 3"},
-			{ansiFgWhite, "/ctx [M1|M2] <n> -> CTX por modelo  |  Ej: /ctx M2 4096"},
-			{ansiFgWhite, "/compactar -> resumir turnos viejos  |  Ej: /compactar"},
-			{ansiFgWhite, "/sesiones -> guardar/reanudar chats  |  Ej: /sesiones"},
-			{ansiFgWhite, "/ajustes -> temp, maxtok, prompts clic  |  Ej: /ajustes"},
-			{ansiFgWhite, "/sandbox mejorar <arch> [orden]  |  Ej: /sandbox mejorar calc.py agrega menú"},
-			{ansiFgWhite, "/sandbox env | py venv | py install <pkg>  |  Ej: /sandbox py install colorama"},
-			{ansiFgWhite, "/sandbox go init | go get <mod> | go tidy|vet|test|build  |  Ej: /sandbox go vet"},
-			{ansiFgWhite, "Soporte completo para scripts .sh, .py, .go, .js, .ts y .lua en sandbox y bucle agent"},
-			{ansiFgWhite, "/log | /log limpiar -> ver eventos  |  Ej: /log"},
-			{ansiFgWhite, "/exportar -> guarda chat+log y copia  |  Ej: /exportar"},
-			{ansiFgWhite, "/perfil <modo> -> charla/programador/agente  |  Ej: /perfil programador"},
-			{ansiFgWhite, "/models -> listar modelos del server  |  Ej: /models"},
-			{ansiFgWhite, "/recargar -> releer .env sin reiniciar  |  Ej: /recargar"},
-			{ansiFgWhite, "/restablecer -> volver a charla base  |  Ej: /restablecer"},
-			{ansiFgMuted, ""},
-			{ansiBold + ansiFgYellow, "MEMORIA DE NOTAS Y VERDAD (SQLite 5 MB)"},
-			{ansiFgWhite, "/guardar <nota> · /guardar archivo <ruta> · /guardar script <nombre> · /guardar lua"},
-			{ansiFgWhite, "/guardar importar <data/errors_memory.json> -> importa notas a memoria JSON"},
-			{ansiFgWhite, "/verdad -> revisor/editor (éxitos, fallos, fallos ocultos, [PROBADO] vs [OPINIÓN MODELO])"},
-			{ansiFgWhite, "/verdad volumenes -> ver archivos verdad_001.db (rotación auto 5 MB)  |  Ej: /verdad volumenes"},
-			{ansiFgWhite, "/verdad buscar <q> | rol <rol> | fecha <hoy|semana|mes|todas> | tipo <exito|fallo|fallo_oculto|nota>"},
-			{ansiFgWhite, "/verdad exportar | /verdad importar [ruta] -> copia/importa Verdad en texto plano .txt"},
-			{ansiFgWhite, "/verdad nuevo <titulo> | <resultado> -> guarda como opinión (pregunta si hay duplicado/contradicción)"},
-			{ansiFgWhite, "/verdad borrar <id> -> borra registro  |  En el panel: +Sirvió/-Mal, Historia/Restaurar, Marcar vistas"},
-			{ansiFgWhite, "/reset -> limpia chat y recarga CTX  |  Ej: /reset"},
-			{ansiFgWhite, "/salir -> cierra GoLlama (o F10)  |  Ej: /salir"},
+			{ansiBold + ansiFgYellow, "NÚCLEO, INTERFAZ, MODELOS Y TOKENS"},
+			{ansiFgWhite, "/modelos -> panel 3 modelos | /modelos 3 on|off | on|off | embed on|off"},
+			{ansiFgWhite, "/models -> lista modelos reportados por el servidor activo"},
+			{ansiFgWhite, "/herramientas [on|off <1-4|todas>] -> ahorro de tokens (F3)"},
+			{ansiFgWhite, "/ctx [M1|M2] <n> -> CTX real por modelo  |  Ej: /ctx M2 4096"},
+			{ansiFgWhite, "/compactar -> resume turnos viejos  |  /sesiones -> guardar/reanudar chats"},
+			{ansiFgWhite, "/ajustes -> temp, maxtok, prompts clic  |  /perfil charla|programador|agente"},
+			{ansiFgWhite, "/log | /log limpiar -> ver o limpiar eventos  |  /exportar -> guarda chat+log"},
+			{ansiFgWhite, "/recargar -> releer .env sin reiniciar  |  /restablecer -> charla base"},
+			{ansiFgWhite, "/reset -> limpia chat y recarga CTX  |  /salir -> cierra GoLlama (F10)"},
+			{ansiFgWhite, "lee <url> -> lectura auto en charla  |  Soporte .sh, .py, .go, .js, .ts y .lua"},
 		}
 		if a.registry != nil {
 			if modHelp := a.registry.AllHelp(); len(modHelp) > 0 {
 				rawHelp = append(rawHelp, helpRow{ansiFgMuted, ""})
-				rawHelp = append(rawHelp, helpRow{ansiBold + ansiFgYellow, "NÚCLEO DESACOPLADO, MÓDULOS Y PROMPTS (.env)"})
+				rawHelp = append(rawHelp, helpRow{ansiBold + ansiFgYellow, "MÓDULOS DESACOPLADOS (internal/tools/registry.go)"})
 				for _, mh := range modHelp {
 					rawHelp = append(rawHelp, helpRow{ansiFgWhite, fmt.Sprintf("%s -> %s  |  Ej: %s", mh.Syntax, mh.Summary, mh.Example)})
 				}
@@ -4059,34 +3226,6 @@ func wrapText(s string, width int) []string {
 	return out
 }
 
-const (
-	maxFileReadBytes   = 256 * 1024
-	maxFilePromptChars = 12000
-)
-
-func hasFileCommandPrefix(prompt string) bool {
-	return strings.HasPrefix(prompt, "/archivo ") ||
-		strings.HasPrefix(prompt, "/leer ") ||
-		strings.HasPrefix(prompt, "/file ") ||
-		strings.HasPrefix(prompt, "/resumir ") ||
-		strings.HasPrefix(prompt, "/resume ")
-}
-
-func stripFileCommandPrefix(prompt string) (rest string, isSummarize bool) {
-	switch {
-	case strings.HasPrefix(prompt, "/archivo "):
-		return strings.TrimPrefix(prompt, "/archivo "), false
-	case strings.HasPrefix(prompt, "/leer "):
-		return strings.TrimPrefix(prompt, "/leer "), false
-	case strings.HasPrefix(prompt, "/file "):
-		return strings.TrimPrefix(prompt, "/file "), false
-	case strings.HasPrefix(prompt, "/resumir "):
-		return strings.TrimPrefix(prompt, "/resumir "), true
-	default:
-		return strings.TrimPrefix(prompt, "/resume "), true
-	}
-}
-
 func expandHomePath(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -4137,64 +3276,8 @@ func parsePathAndInstruction(input string) (string, string) {
 	return filePath, instruction
 }
 
-func readLocalTextFile(rawPath string, maxChars int) (content string, totalRunes int, truncated bool, err error) {
-	if strings.ContainsRune(rawPath, 0) {
-		return "", 0, false, fmt.Errorf("ruta inválida")
-	}
-	cleanPath := filepath.Clean(rawPath)
-	info, err := os.Stat(cleanPath)
-	if err != nil {
-		return "", 0, false, fmt.Errorf("no se pudo acceder a %q: %w", cleanPath, err)
-	}
-	if info.IsDir() {
-		return "", 0, false, fmt.Errorf("la ruta %q es una carpeta, no un archivo", cleanPath)
-	}
-	f, err := os.Open(cleanPath)
-	if err != nil {
-		return "", 0, false, fmt.Errorf("no se pudo abrir %q: %w", cleanPath, err)
-	}
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxFileReadBytes))
-	if err != nil {
-		return "", 0, false, fmt.Errorf("error leyendo %q: %w", cleanPath, err)
-	}
-	if len(data) == 0 {
-		return "", 0, false, fmt.Errorf("el archivo %q está vacío", cleanPath)
-	}
-	sample := data
-	if len(sample) > 4096 {
-		sample = sample[:4096]
-	}
-	if bytes.IndexByte(sample, 0) != -1 {
-		return "", 0, false, fmt.Errorf("el archivo parece binario; solo se admiten archivos de texto plano")
-	}
-	text := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(string(data), "\r\n", "\n"), "\r", "\n"))
-	if text == "" {
-		return "", 0, false, fmt.Errorf("el archivo %q no contiene texto legible", cleanPath)
-	}
-	runes := []rune(text)
-	totalRunes = len(runes)
-	if info.Size() > maxFileReadBytes {
-		truncated = true
-	}
-	if maxChars > 0 && len(runes) > maxChars {
-		text = string(runes[:maxChars]) + "…"
-		truncated = true
-	}
-	return text, totalRunes, truncated, nil
-}
-
 var (
-	reCodeFence     = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_+-]+)?\\s*\\n(.*?)```")
-	reInlineHTTPURL = regexp.MustCompile(`https?://\S+`)
-	urlIntentVerbs  = []string{
-		"lee ", "leer ", "leeme ", "léeme ",
-		"resume ", "resumir ", "resumeme ", "resúmeme ",
-		"abre ", "abrir ", "consulta ", "consultar ",
-		"explica ", "explicar ", "revisa ", "revisar ",
-		"mira ", "analiza ", "analizar ",
-	}
+	reCodeFence = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_+-]+)?\\s*\\n(.*?)```")
 )
 
 func extractFirstCodeBlock(text string) string {
@@ -4261,38 +3344,6 @@ func countNonEmptyLines(s string) int {
 		}
 	}
 	return n
-}
-
-func extractDirectURLIntent(prompt string) (targetURL, question string, ok bool) {
-	trimmed := strings.TrimSpace(prompt)
-	if trimmed == "" {
-		return "", "", false
-	}
-	loc := reInlineHTTPURL.FindStringIndex(trimmed)
-	if loc == nil {
-		return "", "", false
-	}
-	rawURL := strings.TrimRight(trimmed[loc[0]:loc[1]], ".,;:!?)>]\"'")
-	if rawURL == "" {
-		return "", "", false
-	}
-	isBareURL := rawURL == strings.TrimRight(trimmed, ".,;:!?)>]\"'")
-	lower := strings.ToLower(trimmed)
-	hasVerb := false
-	for _, v := range urlIntentVerbs {
-		if strings.HasPrefix(lower, v) {
-			hasVerb = true
-			break
-		}
-	}
-	if !isBareURL && !hasVerb {
-		return "", "", false
-	}
-	extra := strings.TrimSpace(trimmed[:loc[0]] + " " + trimmed[loc[1]:])
-	if isBareURL || extra == "" {
-		extra = "Resume los datos principales de esta página en español."
-	}
-	return rawURL, extra, true
 }
 
 func hasMorePending(tasks []planner.Task) bool {
@@ -4395,27 +3446,6 @@ func parseContextExceededError(err error) (promptTok int, nCtx int, ok bool) {
 		}
 	}
 	return promptTok, nCtx, nCtx >= 256
-}
-
-func computeWebCharBudgets(effectiveCtx int, maxOut int) (fetchChars int, promptChars int) {
-	if effectiveCtx <= 0 {
-		effectiveCtx = 4096
-	}
-	reserveOut := min(maxOut, max(256, effectiveCtx/4))
-	reserveOverhead := 750
-	availTok := effectiveCtx - reserveOut - reserveOverhead
-	if availTok < 700 {
-		availTok = max(450, effectiveCtx/2)
-	}
-	promptChars = availTok * 2
-	if promptChars < 1600 {
-		promptChars = 1600
-	}
-	if promptChars > 14000 {
-		promptChars = 14000
-	}
-	fetchChars = max(8000, min(12000, promptChars*2))
-	return fetchChars, promptChars
 }
 
 func estimateRequestPromptTokens(msgs []llama.Message, tools []llama.Tool) int {
@@ -4708,3 +3738,84 @@ func (h tuiUIHost) SetLastWebPage(page *websearch.PageContent) {
 	h.app.emit(uiEvent{kind: evSetWebPage, webPage: cp})
 }
 
+func (h tuiUIHost) SetStatus(text string) {
+	if h.app == nil {
+		return
+	}
+	h.app.emit(uiEvent{kind: evStatus, status: text})
+}
+
+func (h tuiUIHost) RefreshPanel(name string) {
+	if h.app == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "plan":
+		h.app.emit(uiEvent{kind: evReloadPlan})
+	case "verdad", "truth":
+		h.app.emit(uiEvent{kind: evRefreshTruth})
+	case "sandbox":
+		h.app.refreshSandboxScripts()
+	}
+}
+
+func (h tuiUIHost) TriggerUI(action, arg string) {
+	if h.app == nil {
+		return
+	}
+	a := h.app
+	switch action {
+	case "truth_cmd":
+		a.handleTruthCommand(arg)
+	case "sandbox_env_panel":
+		a.sandboxEnvMode = true
+		a.improvePromptMode = false
+		a.panelScroll = 0
+		a.panel = panelSandbox
+	case "sandbox_py":
+		parts := strings.Fields(arg)
+		if len(parts) == 0 {
+			a.addLog(msgWarn, "Uso: /sandbox py venv | install <pkg> | list | freeze")
+			return
+		}
+		op := strings.ToLower(parts[0])
+		pkg := ""
+		if len(parts) > 1 {
+			pkg = parts[1]
+		}
+		if op == "install" && pkg == "" {
+			a.addLog(msgWarn, "Uso: /sandbox py install <paquete>  Ej: /sandbox py install colorama")
+			return
+		}
+		a.startSandboxEnvAction("py", op, pkg)
+	case "sandbox_go":
+		parts := strings.Fields(arg)
+		if len(parts) == 0 {
+			a.addLog(msgWarn, "Uso: /sandbox go init [modulo] | get <modulo> | tidy | vet | test | build")
+			return
+		}
+		op := strings.ToLower(parts[0])
+		mod := ""
+		if len(parts) > 1 {
+			mod = parts[1]
+		}
+		if op == "get" && mod == "" {
+			a.addLog(msgWarn, "Uso: /sandbox go get <modulo>  Ej: /sandbox go get github.com/fatih/color")
+			return
+		}
+		a.startSandboxEnvAction("go", op, mod)
+	case "sandbox_review":
+		target, instr := parsePathAndInstruction(arg)
+		a.startSandboxReviewOrImprove(target, false, instr)
+	case "sandbox_improve":
+		target, instr := parsePathAndInstruction(arg)
+		a.startSandboxReviewOrImprove(target, true, instr)
+	case "exec_loop":
+		if a.busy {
+			a.addLog(msgWarn, "Ya hay una ejecución en curso. Pulsa Ctrl+C para cancelarla.")
+			return
+		}
+		a.panel = panelNone
+		a.startExecutionLoop(arg)
+	}
+}

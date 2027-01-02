@@ -45,10 +45,13 @@ func (m *infoModule) HandleCommand(_ context.Context, host core.UIHost, hub *cor
 	case "/modulos", "/módulos", "/modules", "/plugins":
 		var b strings.Builder
 		b.WriteString("Módulos desacoplados conectados al núcleo (internal/tools/registry.go):\n")
-		b.WriteString("  · nucleo_info — /modulos, /env (inspector del Hub y .env)\n")
-		b.WriteString("  · memoria     — /memoria, /guardar, /olvidar (guardar_error, buscar_errores)\n")
-		b.WriteString("  · web         — /buscar, /web, /web temas|ejemplos|guardar (buscar_web, leer_pagina)\n")
-		b.WriteString("  · sandbox     — /sandbox, /auditar, /plan, /ejecutar\n")
+		b.WriteString("  · nucleo_info  — /modulos, /env (inspector del Hub y .env)\n")
+		b.WriteString("  · memoria      — /memoria, /guardar, /olvidar (guardar_error, buscar_errores)\n")
+		b.WriteString("  · verdad       — /verdad, /auditar (registros [PROBADO]/[OPINIÓN] y auditoría)\n")
+		b.WriteString("  · web          — /buscar, /web, /web temas|ejemplos|guardar (buscar_web, leer_pagina)\n")
+		b.WriteString("  · archivos     — /archivo, /leer, /file, /resumir (lectura adaptativa al CTX)\n")
+		b.WriteString("  · sandbox      — /sandbox on|off|ruta|ls|cat|deshacer|env|py|go|revisar|mejorar\n")
+		b.WriteString("  · planificador — /plan, /plan limpiar, /ejecutar (bucle controlado)\n")
 		if hub != nil && hub.Config != nil {
 			fmt.Fprintf(&b, "\nPara agregar otra herramienta: crea un archivo en internal/tools/ y regístralo en registry.go (no hace falta tocar core ni tui).\nArchivo .env activo: %s (cargado=%v)", hub.Config.EnvFile, hub.Config.EnvLoaded)
 		}
