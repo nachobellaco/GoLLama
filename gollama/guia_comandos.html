@@ -1151,12 +1151,12 @@ AGENT_SLEEP_SEC=3</pre>
         notes: "Alias: /dir. Motor central en internal/filesearch/files.go."
       },
       {
-        cmd: "/correo [estado|borrador|borradores|prueba|enviar]",
+        cmd: "/correo [estado|config|verificar|borrador|borradores|prueba|enviar]",
         cat: "nucleo",
         catLabel: "Núcleo",
-        desc: "Gestiona borradores locales y envío seguro de correos SMTP/TLS configurado en .env.",
-        example: "/correo enviar ana@ejemplo.com | Estado | Todo listo",
-        notes: "Motor en internal/email/smtp.go (herramienta #6 en F3). Variables SMTP_* en .env. Siempre pide [S/N]."
+        desc: "Menú clicable de configuración SMTP (14 proveedores modernos y clásicos), verificación paso a paso, borradores y envío con [S/N].",
+        example: "/correo config",
+        notes: "Botón [Config] en F3 #6. Guarda en .env (permisos 0600, contraseña oculta). Soporta PLAIN, LOGIN, CRAM-MD5 y relay local."
       },
       {
         cmd: "/ajustes",

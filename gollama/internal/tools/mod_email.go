@@ -18,7 +18,11 @@ func (m *emailModule) ID() string    { return "correos" }
 func (m *emailModule) Title() string { return "Plugin de Correos (SMTP)" }
 func (m *emailModule) Group() string { return "NÚCLEO, MÓDULOS Y .ENV" }
 func (m *emailModule) Description() string {
-	return "Motor en internal/email/smtp.go: borradores locales y envío SMTP/TLS desde .env con [S/N], activable en F3 (#6)."
+	return "Motor en internal/email/: proveedores modernos y clásicos, verificación paso a paso, borradores y envío SMTP/TLS con [S/N] (F3 #6)."
+}
+
+func (m *emailModule) ConfigPanel() core.ConfigAction {
+	return core.ConfigAction{Label: "Config", PanelID: "email_config"}
 }
 
 func (m *emailModule) Commands() []core.CommandHelp {
@@ -53,6 +57,12 @@ func (m *emailModule) Commands() []core.CommandHelp {
 			Example: "/correo prueba yo@ejemplo.com",
 			Summary: "envía un correo de prueba para verificar .env (pide [S/N])",
 		},
+		{
+			Group:   m.Group(),
+			Syntax:  "/correo verificar",
+			Example: "/correo verificar",
+			Summary: "prueba conexión, cifrado TLS y autenticación SMTP paso a paso",
+		},
 	}
 }
 
@@ -79,7 +89,37 @@ func (m *emailModule) HandleCommand(_ context.Context, host core.UIHost, hub *co
 	lower := strings.ToLower(rest)
 
 	switch {
-	case rest == "" || lower == "estado" || lower == "status" || lower == "config":
+	case lower == "config" || lower == "ajustes" || lower == "menu":
+		host.OpenPanel("email_config")
+		return true, nil
+
+	case lower == "verificar" || lower == "check":
+		cfg := email.LoadConfigFromEnv()
+		if !host.RunAsync("Verificando SMTP...", func(workCtx context.Context) {
+			steps := email.VerifyConnection(workCtx, cfg)
+			var b strings.Builder
+			b.WriteString("Verificación SMTP paso a paso:")
+			allOK := true
+			for _, st := range steps {
+				tag := "[OK]"
+				if !st.OK {
+					tag = "[FAIL]"
+					allOK = false
+				}
+				fmt.Fprintf(&b, "\n  %s %s: %s", tag, st.Name, st.Detail)
+			}
+			level := "ok"
+			if !allOK {
+				level = "error"
+			}
+			host.LogEvent("EMAIL_CHECK", fmt.Sprintf("host=%s:%d ok=%v", cfg.Host, cfg.Port, allOK))
+			host.Log(level, b.String())
+		}) {
+			host.Log("warn", "Espera a que termine la tarea actual antes de verificar SMTP.")
+		}
+		return true, nil
+
+	case rest == "" || lower == "estado" || lower == "status":
 		cfg := email.LoadConfigFromEnv()
 		passState := "no"
 		if cfg.Pass != "" {
@@ -89,8 +129,8 @@ func (m *emailModule) HandleCommand(_ context.Context, host core.UIHost, hub *co
 		if cfg.Enabled {
 			state = "ACTIVO"
 		}
-		msg := fmt.Sprintf("Plugin de Correos [%s]:\n  · Servidor:   %s:%d (%s)\n  · Remitente:  %s\n  · Usuario:    %s\n  · Contraseña: %s\n  · Variables en .env: SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_TLS_MODE\n  · Tip: tras editar .env ejecuta /recargar. Comandos: borrador, borradores, prueba, enviar.",
-			state, firstNonEmpty(cfg.Host, "(sin configurar)"), cfg.Port, cfg.TLSMode,
+		msg := fmt.Sprintf("Plugin de Correos [%s] · proveedor: %s\n  · Servidor:   %s:%d (%s / auth %s)\n  · Remitente:  %s\n  · Usuario:    %s\n  · Contraseña: %s\n  · Usa /correo config (o F3 -> [Config]) para el menú clicable y verificación paso a paso.",
+			state, firstNonEmpty(cfg.Provider, "custom"), firstNonEmpty(cfg.Host, "(sin configurar)"), cfg.Port, cfg.TLSMode, cfg.AuthMethod,
 			firstNonEmpty(cfg.From, "(sin configurar)"), firstNonEmpty(cfg.User, "(sin auth)"), passState)
 		host.Log("system", msg)
 		return true, nil

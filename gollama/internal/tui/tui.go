@@ -16,6 +16,7 @@ import (
 
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/core"
+	"github.com/usuario/gollama/internal/email"
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/planner"
@@ -70,6 +71,7 @@ const (
 	panelNone overlayKind = iota
 	panelModels
 	panelTools
+	panelEmailConfig
 	panelSandbox
 	panelPlan
 	panelMemory
@@ -123,6 +125,7 @@ const (
 	evSetCtxUsed
 	evAddTokens
 	evPortHealth
+	evSetEmailSteps
 )
 
 type portHealth struct {
@@ -144,8 +147,9 @@ type uiEvent struct {
 	webPage       *websearch.PageContent
 	tokens        int
 	modelSlot string
-	health    *portHealth
-	err       error
+	health     *portHealth
+	emailSteps []email.CheckStep
+	err        error
 }
 
 type embedAdapter struct {
@@ -286,6 +290,12 @@ type app struct {
 	taskCancel         context.CancelFunc
 	pendingConf        *confirmRequest
 	pendingTruthChoice *truthChoiceRequest
+
+	emailCfg              email.Config
+	emailCfgEditField     string
+	emailCfgTestTo        string
+	emailCfgShowProviders bool
+	emailCfgSteps         []email.CheckStep
 
 	buttons  []btnRect
 	uiCh     chan uiEvent
@@ -639,6 +649,8 @@ func (a *app) handleUIEvent(ev uiEvent) {
 			a.health = *ev.health
 			a.logEvent("PORT_HEALTH", fmt.Sprintf("M1=%s M2=%s E=%s", ev.health.primary, ev.health.code, ev.health.embed))
 		}
+	case evSetEmailSteps:
+		a.emailCfgSteps = ev.emailSteps
 	case evReloadPlan:
 		a.reloadPlan()
 	case evRefreshTruth:
@@ -778,6 +790,22 @@ func (a *app) handleInput(ev inputEvent) {
 	case keyF10:
 		a.quitting = true
 	case keyEscape:
+		if a.panel == panelEmailConfig {
+			if a.emailCfgEditField != "" {
+				a.emailCfgEditField = ""
+				a.inputRunes = nil
+				a.cursor = 0
+				return
+			}
+			if a.emailCfgShowProviders {
+				a.emailCfgShowProviders = false
+				a.panelScroll = 0
+				return
+			}
+			a.panelScroll = 0
+			a.panel = panelTools
+			return
+		}
 		if a.panel != panelNone {
 			a.panel = panelNone
 		} else if a.busy {
@@ -843,10 +871,16 @@ func (a *app) handleInput(ev inputEvent) {
 			a.inputRunes = append(a.inputRunes[:a.cursor], a.inputRunes[a.cursor+1:]...)
 		}
 	case keyEnter:
-		line := strings.TrimSpace(string(a.inputRunes))
+		rawLine := string(a.inputRunes)
+		line := strings.TrimSpace(rawLine)
 		a.inputRunes = nil
 		a.cursor = 0
 		a.cmdHistIdx = -1
+		if a.panel == panelEmailConfig && a.emailCfgEditField != "" {
+			// No guardar contraseñas ni campos sensibles en el historial de comandos.
+			a.handleEmailConfigSubmit(rawLine)
+			return
+		}
 		if line != "" {
 			a.cmdHistory = append(a.cmdHistory, line)
 			if len(a.cmdHistory) > 100 {
@@ -1297,7 +1331,7 @@ func (a *app) executeAction(action string) {
 		case strings.HasPrefix(action, "quick:"):
 			a.runQuickPrompt(strings.TrimPrefix(action, "quick:"))
 		default:
-			if !a.handleTruthAction(action) {
+			if !a.handleEmailConfigAction(action) && !a.handleTruthAction(action) {
 				a.adjustSetting(action)
 			}
 		}
@@ -2513,6 +2547,9 @@ func (a *app) render() {
 	currentRow++
 	inputRow := currentRow
 	promptPrefix := fmt.Sprintf("[%s] > ", p.Name)
+	if a.panel == panelEmailConfig && a.emailCfgEditField != "" {
+		promptPrefix = fmt.Sprintf("[SMTP:%s] > ", a.emailCfgEditField)
+	}
 	promptLen := utf8.RuneCountInString(promptPrefix)
 	availInput := max(8, w-promptLen-1)
 	viewStart := 0
@@ -2521,6 +2558,9 @@ func (a *app) render() {
 	}
 	viewEnd := min(len(a.inputRunes), viewStart+availInput)
 	visibleInput := string(a.inputRunes[viewStart:viewEnd])
+	if a.panel == panelEmailConfig && a.emailCfgEditField == "pass" {
+		visibleInput = strings.Repeat("•", viewEnd-viewStart)
+	}
 	cursorCol := promptLen + (a.cursor - viewStart) + 1
 
 	inputFill := max(0, w-promptLen-utf8.RuneCountInString(visibleInput))
@@ -2792,18 +2832,19 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 		writeLine(ansiFgMuted, "")
 
 		items := []struct {
-			num  string
-			key  string
-			on   bool
-			desc string
-			cost int
+			num      string
+			key      string
+			moduleID string
+			on       bool
+			desc     string
+			cost     int
 		}{
-			{"1", "guardar_error", p.Tools.SaveError, "Proponer guardar errores/notas (pide confirmación)", llama.EstimateToolTokens(llama.ToolsFromAll(true, false, false, false, false, false))},
-			{"2", "buscar_errores", p.Tools.SearchMemory, "Buscar en memoria antes de responder", llama.EstimateToolTokens(llama.ToolsFromAll(false, true, false, false, false, false))},
-			{"3", "buscar_web", p.Tools.WebSearch, "Permitir búsquedas automáticas en internet", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, true, false, false, false))},
-			{"4", "leer_pagina", p.Tools.FetchURL, "Permitir leer una URL pública indicada", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, true, false, false))},
-			{"5", "archivos_locales", p.Tools.FileSearch, "Buscar, comparar (diff/SHA-256) e inspeccionar (internal/filesearch/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, true, false))},
-			{"6", "preparar_correo", p.Tools.Email, "Preparar/enviar correo SMTP con [S/N] (internal/email/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, false, true))},
+			{"1", "guardar_error", "memoria", p.Tools.SaveError, "Proponer guardar errores/notas (pide confirmación)", llama.EstimateToolTokens(llama.ToolsFromAll(true, false, false, false, false, false))},
+			{"2", "buscar_errores", "memoria", p.Tools.SearchMemory, "Buscar en memoria antes de responder", llama.EstimateToolTokens(llama.ToolsFromAll(false, true, false, false, false, false))},
+			{"3", "buscar_web", "web", p.Tools.WebSearch, "Permitir búsquedas automáticas en internet", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, true, false, false, false))},
+			{"4", "leer_pagina", "web", p.Tools.FetchURL, "Permitir leer una URL pública indicada", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, true, false, false))},
+			{"5", "archivos_locales", "archivos_locales", p.Tools.FileSearch, "Buscar, comparar (diff/SHA-256) e inspeccionar (internal/filesearch/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, true, false))},
+			{"6", "preparar_correo", "correos", p.Tools.Email, "Preparar/enviar correo SMTP con [S/N] (internal/email/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, false, true))},
 		}
 		for _, it := range items {
 			rowNum := startRow + linesDrawn
@@ -2814,8 +2855,22 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 				col = ansiFgGreen
 			}
 			line := fmt.Sprintf("[%s] %s %-18s (~%d tok) - %s", it.num, st, it.key, it.cost, it.desc)
-			writeLine(col, line)
-			a.buttons = append(a.buttons, btnRect{x1: 1, x2: width, y: rowNum, action: "tool_" + it.num})
+			cfgAction, hasCfg := core.ConfigAction{}, false
+			if a.registry != nil {
+				cfgAction, hasCfg = a.registry.ConfigPanelFor(it.moduleID)
+			}
+			if hasCfg && linesDrawn < height {
+				btnLbl := " [" + firstNonEmpty(cfgAction.Label, "Config") + "] "
+				btnW := utf8.RuneCountInString(btnLbl)
+				mainW := max(10, width-btnW-1)
+				out.WriteString(ansiBgPanel + col + padOrTrim(" "+line, mainW) + ansiReset + ansiBgPanel + ansiBgBtn + ansiBold + ansiFgCyan + btnLbl + ansiReset + ansiBgPanel + " " + ansiReset + "\r\n")
+				a.buttons = append(a.buttons, btnRect{x1: 1, x2: mainW, y: rowNum, action: "tool_" + it.num})
+				a.buttons = append(a.buttons, btnRect{x1: mainW + 1, x2: mainW + btnW, y: rowNum, action: "open_" + cfgAction.PanelID})
+				linesDrawn++
+			} else {
+				writeLine(col, line)
+				a.buttons = append(a.buttons, btnRect{x1: 1, x2: width, y: rowNum, action: "tool_" + it.num})
+			}
 		}
 
 		writeLine(ansiFgMuted, "")
@@ -2839,6 +2894,10 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			out.WriteString(strings.Repeat(" ", max(0, width-x+1)) + ansiReset + "\r\n")
 			linesDrawn++
 		}
+
+	case panelEmailConfig:
+		a.renderEmailConfigPanel(out, width, height, startRow)
+		return
 
 	case panelPlan:
 		writeLine(ansiBold+ansiFgCyan, "PLAN ACTIVO (data/current_plan.json) — [F6 Ejecutar] · [Esc] volver")
@@ -3719,6 +3778,8 @@ func (h tuiUIHost) OpenPanel(name string) {
 		h.app.checkPortsAsync()
 	case "herramientas", "tools":
 		h.app.panel = panelTools
+	case "email_config", "correo_config", "smtp":
+		h.app.openEmailConfigPanel()
 	case "", "none", "cerrar":
 		h.app.panel = panelNone
 	}

@@ -18,13 +18,22 @@ import (
 
 // Config contiene la configuración SMTP/TLS cargada desde variables de entorno (.env).
 type Config struct {
-	Enabled bool
-	Host    string
-	Port    int
-	User    string
-	Pass    string
-	From    string
-	TLSMode string // "starttls" o "ssl"
+	Enabled    bool
+	Provider   string // ID de ProviderPreset (ej. "gmail", "outlook", "classic_starttls")
+	Host       string
+	Port       int
+	User       string
+	Pass       string
+	From       string
+	TLSMode    string // "starttls", "ssl" o "none" (solo LAN/relay clásico)
+	AuthMethod string // "plain", "login", "crammd5" o "none"
+}
+
+// CheckStep informa el resultado individual de cada etapa al verificar una cuenta SMTP.
+type CheckStep struct {
+	Name   string
+	OK     bool
+	Detail string
 }
 
 // DraftInfo resume un borrador guardado localmente en disco.
@@ -38,6 +47,7 @@ type DraftInfo struct {
 // LoadConfigFromEnv lee la configuración SMTP desde las variables de entorno actuales.
 func LoadConfigFromEnv() Config {
 	enabled := parseEnvBool(os.Getenv("SMTP_ENABLED"))
+	provider := strings.ToLower(strings.TrimSpace(os.Getenv("SMTP_PROVIDER")))
 	host := strings.TrimSpace(os.Getenv("SMTP_HOST"))
 	port := 587
 	if rawPort := strings.TrimSpace(os.Getenv("SMTP_PORT")); rawPort != "" {
@@ -59,14 +69,31 @@ func LoadConfigFromEnv() Config {
 			tlsMode = "starttls"
 		}
 	}
+	authMethod := strings.ToLower(strings.TrimSpace(os.Getenv("SMTP_AUTH_METHOD")))
+	if authMethod == "" {
+		if user == "" {
+			authMethod = "none"
+		} else {
+			authMethod = "plain"
+		}
+	}
+	if provider == "" {
+		if p, ok := DetectProviderByEmail(from); ok {
+			provider = p.ID
+		} else {
+			provider = "custom"
+		}
+	}
 	return Config{
-		Enabled: enabled,
-		Host:    host,
-		Port:    port,
-		User:    user,
-		Pass:    pass,
-		From:    from,
-		TLSMode: tlsMode,
+		Enabled:    enabled,
+		Provider:   provider,
+		Host:       host,
+		Port:       port,
+		User:       user,
+		Pass:       pass,
+		From:       from,
+		TLSMode:    tlsMode,
+		AuthMethod: authMethod,
 	}
 }
 
@@ -79,27 +106,47 @@ func parseEnvBool(v string) bool {
 	}
 }
 
-// ValidateReady comprueba que la configuración SMTP esté lista antes de abrir una conexión.
-func (c Config) ValidateReady() error {
-	if !c.Enabled {
-		return errors.New("SMTP desactivado. Configura SMTP_ENABLED=true en .env y ejecuta /recargar")
-	}
-	if c.Host == "" {
+// ValidateParams comprueba campos de conexión y autenticación (sin exigir Enabled).
+func (c Config) ValidateParams() error {
+	if strings.TrimSpace(c.Host) == "" {
 		return errors.New("falta SMTP_HOST en .env")
 	}
-	if c.From == "" {
+	if c.Port <= 0 || c.Port > 65535 {
+		return fmt.Errorf("SMTP_PORT inválido (%d): debe estar entre 1 y 65535", c.Port)
+	}
+	if strings.TrimSpace(c.From) == "" {
 		return errors.New("falta SMTP_FROM (o SMTP_USER) en .env")
 	}
-	if _, err := mail.ParseAddress(c.From); err != nil {
+	if _, err := mail.ParseAddress(SanitizeHeader(c.From)); err != nil {
 		return fmt.Errorf("SMTP_FROM inválido (%q): %w", c.From, err)
 	}
-	if c.User != "" && c.Pass == "" {
-		return errors.New("falta SMTP_PASS en .env para autenticar con SMTP_USER")
+	switch c.TLSMode {
+	case "starttls", "ssl", "none":
+	default:
+		return fmt.Errorf("SMTP_TLS_MODE inválido (%q): usa 'starttls', 'ssl' o 'none'", c.TLSMode)
 	}
-	if c.TLSMode != "starttls" && c.TLSMode != "ssl" {
-		return fmt.Errorf("SMTP_TLS_MODE inválido (%q): usa 'starttls' o 'ssl'", c.TLSMode)
+	switch c.AuthMethod {
+	case "plain", "login", "crammd5", "none":
+	default:
+		return fmt.Errorf("SMTP_AUTH_METHOD inválido (%q): usa 'plain', 'login', 'crammd5' o 'none'", c.AuthMethod)
+	}
+	if c.AuthMethod != "none" {
+		if strings.TrimSpace(c.User) == "" {
+			return fmt.Errorf("falta SMTP_USER para autenticar con %s", strings.ToUpper(c.AuthMethod))
+		}
+		if c.Pass == "" {
+			return errors.New("falta SMTP_PASS en .env para autenticar con SMTP_USER")
+		}
 	}
 	return nil
+}
+
+// ValidateReady comprueba que SMTP esté habilitado y correctamente configurado antes de enviar.
+func (c Config) ValidateReady() error {
+	if !c.Enabled {
+		return errors.New("SMTP desactivado. Actívalo en F3 -> Config correo o con SMTP_ENABLED=true en .env")
+	}
+	return c.ValidateParams()
 }
 
 // DraftsDir devuelve la ruta donde se almacenan los borradores de correo locales.
@@ -197,7 +244,139 @@ func SanitizeHeader(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// SendSMTP envía un correo de texto plano usando STARTTLS o SSL/TLS con TLS >= 1.2.
+// loginAuth implementa el método clásico RFC/Microsoft AUTH LOGIN en Go puro.
+type loginAuth struct {
+	username string
+	password string
+}
+
+func (a *loginAuth) Start(_ *smtp.ServerInfo) (string, []byte, error) {
+	return "LOGIN", nil, nil
+}
+
+func (a *loginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
+	if !more {
+		return nil, nil
+	}
+	prompt := strings.ToLower(strings.TrimSpace(string(fromServer)))
+	switch {
+	case strings.Contains(prompt, "user"):
+		return []byte(a.username), nil
+	case strings.Contains(prompt, "pass"):
+		return []byte(a.password), nil
+	default:
+		return nil, fmt.Errorf("desafío AUTH LOGIN inesperado: %q", prompt)
+	}
+}
+
+func buildAuth(cfg Config) smtp.Auth {
+	switch cfg.AuthMethod {
+	case "plain":
+		return smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
+	case "login":
+		return &loginAuth{username: cfg.User, password: cfg.Pass}
+	case "crammd5":
+		return smtp.CRAMMD5Auth(cfg.User, cfg.Pass)
+	default:
+		return nil
+	}
+}
+
+func dialAndAuth(ctx context.Context, cfg Config, onStep func(CheckStep)) (*smtp.Client, error) {
+	report := func(name string, ok bool, detail string) {
+		if onStep != nil {
+			onStep(CheckStep{Name: name, OK: ok, Detail: detail})
+		}
+	}
+
+	if err := cfg.ValidateParams(); err != nil {
+		report("Parámetros", false, err.Error())
+		return nil, err
+	}
+	report("Parámetros", true, fmt.Sprintf("%s:%d (%s / auth %s)", cfg.Host, cfg.Port, strings.ToUpper(cfg.TLSMode), strings.ToUpper(cfg.AuthMethod)))
+
+	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	tlsCfg := &tls.Config{
+		ServerName: cfg.Host,
+		MinVersion: tls.VersionTLS12,
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	var conn net.Conn
+	var err error
+	if cfg.TLSMode == "ssl" {
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		msg := fmt.Sprintf("no se pudo conectar a %s: %v", addr, err)
+		report("Conexión", false, msg)
+		return nil, errors.New(msg)
+	}
+	if cfg.TLSMode == "ssl" {
+		report("Conexión", true, fmt.Sprintf("SSL/TLS >= 1.2 conectado a %s", addr))
+	} else {
+		report("Conexión", true, fmt.Sprintf("TCP conectado a %s", addr))
+	}
+
+	client, err := smtp.NewClient(conn, cfg.Host)
+	if err != nil {
+		_ = conn.Close()
+		report("Saludo SMTP", false, err.Error())
+		return nil, err
+	}
+
+	if cfg.TLSMode == "starttls" {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(tlsCfg); err != nil {
+				_ = client.Close()
+				msg := fmt.Sprintf("falló STARTTLS: %v", err)
+				report("Cifrado TLS", false, msg)
+				return nil, errors.New(msg)
+			}
+			report("Cifrado TLS", true, "STARTTLS negociado (TLS >= 1.2)")
+		} else {
+			_ = client.Close()
+			msg := "el servidor SMTP no anuncia soporte STARTTLS"
+			report("Cifrado TLS", false, msg)
+			return nil, errors.New(msg)
+		}
+	} else if cfg.TLSMode == "none" {
+		report("Cifrado TLS", true, "Sin cifrado (modo clásico LAN/relay)")
+	} else {
+		report("Cifrado TLS", true, "SSL/TLS activo desde el inicio")
+	}
+
+	if cfg.AuthMethod != "none" {
+		auth := buildAuth(cfg)
+		if err := client.Auth(auth); err != nil {
+			_ = client.Close()
+			msg := fmt.Sprintf("autenticación %s fallida: %v", strings.ToUpper(cfg.AuthMethod), err)
+			report("Autenticación", false, msg)
+			return nil, errors.New(msg)
+		}
+		report("Autenticación", true, fmt.Sprintf("AUTH %s aceptado para %s", strings.ToUpper(cfg.AuthMethod), cfg.User))
+	} else {
+		report("Autenticación", true, "Omitida (relay sin auth)")
+	}
+
+	return client, nil
+}
+
+// VerifyConnection ejecuta los pasos de diagnóstico (parámetros, conexión, TLS y auth)
+// sin enviar ningún correo real.
+func VerifyConnection(ctx context.Context, cfg Config) []CheckStep {
+	var steps []CheckStep
+	client, err := dialAndAuth(ctx, cfg, func(s CheckStep) {
+		steps = append(steps, s)
+	})
+	if err == nil && client != nil {
+		_ = client.Quit()
+	}
+	return steps
+}
+
+// SendSMTP envía un correo de texto plano usando el modo TLS y autenticación configurados.
 func SendSMTP(ctx context.Context, cfg Config, to, subject, body string) error {
 	fromParsed, err := mail.ParseAddress(SanitizeHeader(cfg.From))
 	if err != nil {
@@ -207,46 +386,11 @@ func SendSMTP(ctx context.Context, cfg Config, to, subject, body string) error {
 	if err != nil {
 		return err
 	}
-	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
-	tlsCfg := &tls.Config{
-		ServerName: cfg.Host,
-		MinVersion: tls.VersionTLS12,
-	}
-
-	dialer := &net.Dialer{Timeout: 20 * time.Second}
-	var conn net.Conn
-	if cfg.TLSMode == "ssl" {
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
-	}
-	if err != nil {
-		return fmt.Errorf("no se pudo conectar a %s: %w", addr, err)
-	}
-	defer conn.Close()
-
-	client, err := smtp.NewClient(conn, cfg.Host)
+	client, err := dialAndAuth(ctx, cfg, nil)
 	if err != nil {
 		return err
 	}
 	defer client.Quit()
-
-	if cfg.TLSMode == "starttls" {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(tlsCfg); err != nil {
-				return fmt.Errorf("falló STARTTLS: %w", err)
-			}
-		} else {
-			return errors.New("el servidor SMTP no anuncia soporte STARTTLS")
-		}
-	}
-
-	if cfg.User != "" {
-		auth := smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
-		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("autenticación SMTP fallida: %w", err)
-		}
-	}
 
 	if err := client.Mail(fromParsed.Address); err != nil {
 		return err

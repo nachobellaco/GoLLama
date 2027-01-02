@@ -145,6 +145,17 @@ type PromptModule interface {
 	PreparePrompt(ctx context.Context, host UIHost, hub *Hub, prompt string, budget int) PromptResult
 }
 
+// ConfigAction describe el botón de configuración clicable que una herramienta expone en F3.
+type ConfigAction struct {
+	Label   string
+	PanelID string
+}
+
+// ConfigurableModule es una interfaz opcional para módulos que ofrecen un menú clicable de configuración.
+type ConfigurableModule interface {
+	ConfigPanel() ConfigAction
+}
+
 // Registry almacena los módulos de herramientas conectados al núcleo.
 // Agregar una herramienta nueva solo requiere registrarla aquí sin tocar core ni tui.
 type Registry struct {
@@ -265,4 +276,24 @@ func (r *Registry) PreparePrompt(ctx context.Context, host UIHost, hub *Hub, pro
 		}
 	}
 	return PromptResult{}
+}
+
+// ConfigPanelFor devuelve el botón de configuración exportado por un módulo si implementa ConfigurableModule.
+func (r *Registry) ConfigPanelFor(id string) (ConfigAction, bool) {
+	if r == nil {
+		return ConfigAction{}, false
+	}
+	r.mu.RLock()
+	mod, ok := r.byID[id]
+	r.mu.RUnlock()
+	if !ok {
+		return ConfigAction{}, false
+	}
+	if cm, ok := mod.(ConfigurableModule); ok {
+		action := cm.ConfigPanel()
+		if strings.TrimSpace(action.PanelID) != "" {
+			return action, true
+		}
+	}
+	return ConfigAction{}, false
 }
