@@ -17,10 +17,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/usuario/gollama/internal/config"
+	"github.com/usuario/gollama/internal/core"
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/planner"
 	"github.com/usuario/gollama/internal/sandbox"
+	"github.com/usuario/gollama/internal/tools"
 	"github.com/usuario/gollama/internal/truth"
 	"github.com/usuario/gollama/internal/websearch"
 )
@@ -253,6 +255,8 @@ type app struct {
 	mem       *memory.Store
 	truth     *truth.Store
 	planStore *planner.Store
+	hub       *core.Hub
+	registry  *core.Registry
 
 	width       int
 	height      int
@@ -362,8 +366,19 @@ func Run(ctx context.Context, cfg *config.Config, client *llama.Client, mem *mem
 	a.reloadPlan()
 	a.refreshSandboxScripts()
 	a.refreshTruthEntries()
-	a.logEvent("APP_START", fmt.Sprintf("GoLlama TUI iniciado · perfil=%s · M1=%s · M2=%s · embed=%s · ctx=%d · verdad=%s · log=%s",
-		cfg.ActiveProfile().Name, cfg.LlamaURL, cfg.LlamaCodeURL, cfg.EmbedURL, a.ctxBudget, truthStore.Engine(), evLog.Path()))
+	a.hub = &core.Hub{
+		Config:        a.cfg,
+		PrimaryClient: a.router.primary,
+		CodeClient:    a.router.code,
+		EmbedClient:   a.router.embed,
+		Memory:        a.mem,
+		Truth:         a.truth,
+		Planner:       a.planStore,
+	}
+	a.registry = core.NewRegistry()
+	tools.RegisterDefaults(a.registry)
+	a.logEvent("APP_START", fmt.Sprintf("GoLlama TUI iniciado · perfil=%s · M1=%s · M2=%s · embed=%s · ctx=%d · verdad=%s · modulos=%d · log=%s",
+		cfg.ActiveProfile().Name, cfg.LlamaURL, cfg.LlamaCodeURL, cfg.EmbedURL, a.ctxBudget, truthStore.Engine(), len(a.registry.Modules()), evLog.Path()))
 
 	a.addLog(msgOK, fmt.Sprintf("GoLlama TUI listo (modo único) · M1: %s (%d tok) · Verdad: %s · log: %s", cfg.LlamaURL, a.ctxM1.effectiveBudget(), truthStore.Engine(), evLog.Path()))
 	a.addLog(msgSystem, "Botones abajo: F2 3M · F4 Sandbox · F7 Memoria · Verdad (5MB) · Sesiones · Ajustes · Compactar · Log · Exportar.")
@@ -1475,8 +1490,12 @@ func (a *app) handleSubmit(prompt string) {
 			return
 		}
 		a.router.refresh(a.cfg)
+		if a.hub != nil {
+			a.hub.Config = a.cfg
+			a.hub.RefreshClients(a.router.primary, a.router.code, a.router.embed)
+		}
 		a.logEvent("CONFIG_RELOAD", fmt.Sprintf("archivo=%s perfil=%s", a.cfg.EnvFile, a.cfg.ActiveProfile().Name))
-		a.addLog(msgOK, fmt.Sprintf("Configuración recargada desde %s (perfil: %s).", a.cfg.EnvFile, a.cfg.ActiveProfile().Label))
+		a.addLog(msgOK, fmt.Sprintf("Configuración recargada desde %s (perfil: %s · prompts .env actualizados).", a.cfg.EnvFile, a.cfg.ActiveProfile().Label))
 		a.checkPortsAsync()
 		return
 
@@ -1698,6 +1717,16 @@ func (a *app) handleSubmit(prompt string) {
 	case prompt == "/archivo" || prompt == "/leer" || prompt == "/file" || prompt == "/resumir" || prompt == "/resume":
 		a.addLog(msgSystem, "Uso: /archivo <ruta> [orden]  (alias: /leer, /file, /resumir, /resume)")
 		return
+	}
+
+	// Despachar comandos publicados por módulos desacoplados registrados en internal/tools/registry.go.
+	if a.registry != nil && strings.HasPrefix(prompt, "/") {
+		if handled, err := a.registry.DispatchCommand(a.ctx, tuiUIHost{app: a}, a.hub, prompt); handled {
+			if err != nil {
+				a.addLog(msgError, err.Error())
+			}
+			return
+		}
 	}
 
 	if a.busy {
@@ -2609,7 +2638,7 @@ func (a *app) startChatTurn(prompt string) {
 				return
 			}
 			a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-			formatted := websearch.FormatPageForPromptBudget(page, webPromptChars)
+			formatted := websearch.FormatPageForPromptBudgetWithInstructions(page, webPromptChars, cfgSnapshot.Prompts.WebInstructions)
 			pageTok := estimateTokens(formatted)
 			a.logEvent("WEB_FETCH", fmt.Sprintf("url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, effectiveBudget, len(page.Topics), len(page.Examples)))
 			a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
@@ -2666,7 +2695,7 @@ func (a *app) startChatTurn(prompt string) {
 					return
 				}
 				a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-				formatted := websearch.FormatPageForPromptBudget(page, webPromptChars)
+				formatted := websearch.FormatPageForPromptBudgetWithInstructions(page, webPromptChars, cfgSnapshot.Prompts.WebInstructions)
 				pageTok := estimateTokens(formatted)
 				a.logEvent("WEB_FETCH", fmt.Sprintf("auto url=%s tok~%d budget=%d topics=%d ex=%d", page.URL, pageTok, effectiveBudget, len(page.Topics), len(page.Examples)))
 				a.emit(uiEvent{kind: evAddTokens, tokens: pageTok})
@@ -2932,7 +2961,7 @@ func (a *app) startChatTurn(prompt string) {
 						toolOutput = fmt.Sprintf("Error leyendo la página: %v", err)
 					} else {
 						a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-						toolOutput = websearch.FormatPageForPromptBudget(page, tPrompt)
+						toolOutput = websearch.FormatPageForPromptBudgetWithInstructions(page, tPrompt, cfgSnapshot.Prompts.WebInstructions)
 					}
 					tTok := estimateTokens(toolOutput)
 					a.logEvent("TOOL_CALL", fmt.Sprintf("leer_pagina url=%s tok~%d", args.URL, tTok))
@@ -2940,6 +2969,19 @@ func (a *app) startChatTurn(prompt string) {
 					a.emitLog(msgSystem, fmt.Sprintf("[herramienta leer_pagina: %s · ~%d tok]", args.URL, tTok))
 
 				default:
+					if a.registry != nil {
+						if handled, out, callErr := a.registry.DispatchToolCall(workCtx, tuiUIHost{app: a}, a.hub, tc); handled {
+							if callErr != nil {
+								toolOutput = fmt.Sprintf("Error en herramienta %s: %v", tc.Function.Name, callErr)
+							} else {
+								toolOutput = out
+							}
+							tTok := estimateTokens(toolOutput)
+							a.logEvent("TOOL_CALL", fmt.Sprintf("mod=%s tok~%d", tc.Function.Name, tTok))
+							a.emit(uiEvent{kind: evAddTokens, tokens: tTok})
+							break
+						}
+					}
 					toolOutput = "Herramienta no soportada."
 				}
 
@@ -2980,20 +3022,14 @@ func (a *app) startPlanCreation(goal string) {
 		extraPlanRule := ""
 		if exhaustive {
 			cleanGoal = strings.TrimSpace(goal[len("exhaustivo "):])
-			extraPlanRule = "\nEste es un PLAN DE REVISIÓN EXHAUSTIVO: incluye un paso de ejecución/auditoría que cuente cuántos casos pasaron y cuántos fallaron, liste cada caso fallido exacto, y un paso final de verificación limpia."
+			extraPlanRule = "\n" + cfgSnapshot.Prompts.PlannerExhaustive
 		}
 
 		if lockedScript := planner.ExtractSingleGoalScript(cleanGoal); lockedScript != "" {
 			extraPlanRule += fmt.Sprintf("\nARCHIVO OBLIGATORIO: el usuario pidió EXACTAMENTE '%s'. Usa '%s' en la tercera columna y en los títulos; NO lo renombres ni inventes otro archivo.", lockedScript, lockedScript)
 		}
 
-		sysPrompt := active.SystemText + memBlock +
-			"\n\nDivide el objetivo del usuario en 2 a 4 tareas reales y concretas (NO uses frases genéricas ni copies ejemplos)." +
-			extraPlanRule +
-			"\nResponde solo con una línea por tarea usando el separador | (sin saludos ni explicaciones):" +
-			"\nTAREA 1 | programador | nombre.ext | redactar el código concreto" +
-			"\nReglas: en la segunda columna escribe exactamente 'programador' (código/scripts) o 'agente' (análisis/revisión)." +
-			" En la tercera columna escribe el nombre real exacto del archivo si aplica (o '-' si no aplica). En la cuarta columna escribe la acción específica."
+		sysPrompt := active.SystemText + memBlock + "\n\n" + cfgSnapshot.Prompts.PlannerRules + extraPlanRule
 
 		planMsgs := []llama.Message{
 			{Role: "system", Content: sysPrompt},
@@ -3264,19 +3300,13 @@ func (a *app) startExecutionLoop(rawArgs string) {
 				if lastScriptFailed {
 					taskPrompt += "\n\nATENCIÓN CRÍTICA: El sandbox YA FALLÓ o quedó SIN PRUEBAS válidas. NO puedes aprobar el script como OK; explica el fallo en lenguaje llano."
 				}
-				taskPrompt += "\n\nInstrucciones OBLIGATORIAS de revisión:\n" +
-					"- Empieza EXACTAMENTE con 'VEREDICTO: OK' (solo si cada caso en la salida real coincide exactamente con el objetivo) o 'VEREDICTO: FALLO' (si algún caso está mal, falta o no hubo asserts reales).\n" +
-					"- Compara línea por línea la salida real con cada caso pedido en el objetivo.\n" +
-					"- NO inventes código nuevo ni supongas resultados que no aparezcan en la salida real."
+				taskPrompt += "\n\n" + cfgSnapshot.Prompts.ReviewRules
 			} else if isWriteTask && role == "programador" {
 				goalLow := strings.ToLower(plan.Goal)
 				if strings.Contains(goalLow, "valid") || strings.Contains(goalLow, "caso") || strings.Contains(goalLow, "test") ||
 					strings.Contains(goalLow, "prueba") || strings.Contains(goalLow, "verific") || strings.Contains(goalLow, "comprob") ||
 					strings.Contains(goalLow, "assert") {
-					taskPrompt += "\n\nRequisito de verificación automática:\n" +
-						"- Incluye comprobaciones reales con el resultado esperado de cada caso (assert / unittest / testing / node:assert).\n" +
-						"- Imprime '[OK] <caso>' por cada caso correcto y '[FAIL] <caso>' si alguno no coincide, terminando con exit != 0 si hay algún fallo.\n" +
-						"- Revisa cuidadosamente las condiciones booleanas (no encadenes 'elif not isinstance(...)' mutuamente excluyentes)."
+					taskPrompt += "\n\n" + cfgSnapshot.Prompts.VerifyRules
 				}
 			}
 			if task.Script != "" {
@@ -4112,6 +4142,15 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgWhite, "/reset -> limpia chat y recarga CTX  |  Ej: /reset"},
 			{ansiFgWhite, "/salir -> cierra GoLlama (o F10)  |  Ej: /salir"},
 		}
+		if a.registry != nil {
+			if modHelp := a.registry.AllHelp(); len(modHelp) > 0 {
+				rawHelp = append(rawHelp, helpRow{ansiFgMuted, ""})
+				rawHelp = append(rawHelp, helpRow{ansiBold + ansiFgYellow, "NÚCLEO DESACOPLADO, MÓDULOS Y PROMPTS (.env)"})
+				for _, mh := range modHelp {
+					rawHelp = append(rawHelp, helpRow{ansiFgWhite, fmt.Sprintf("%s -> %s  |  Ej: %s", mh.Syntax, mh.Summary, mh.Example)})
+				}
+			}
+		}
 		var wrapped []helpRow
 		maxW := max(24, width-2)
 		for _, hr := range rawHelp {
@@ -4837,4 +4876,62 @@ func responseTokenStats(res llama.StreamResult, reqMsgs []llama.Message, tools [
 	totalTok = promptTok + genTok
 	return promptTok, genTok, totalTok, approx
 }
+
+// tuiUIHost implementa core.UIHost para que los módulos desacoplados en internal/tools/
+// puedan interactuar con la interfaz sin depender de detalles internos de tui.go.
+type tuiUIHost struct {
+	app *app
+}
+
+func (h tuiUIHost) Log(level string, text string) {
+	if h.app == nil {
+		return
+	}
+	kind := msgSystem
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "ok", "success":
+		kind = msgOK
+	case "warn", "warning":
+		kind = msgWarn
+	case "error", "err":
+		kind = msgError
+	}
+	h.app.emitLog(kind, text)
+}
+
+func (h tuiUIHost) LogEvent(tag string, detail string) {
+	if h.app == nil {
+		return
+	}
+	h.app.logEvent(tag, detail)
+}
+
+func (h tuiUIHost) AddTokens(slot string, tokens int) {
+	if h.app == nil || tokens <= 0 {
+		return
+	}
+	h.app.emit(uiEvent{kind: evAddTokens, modelSlot: slot, tokens: tokens})
+}
+
+func (h tuiUIHost) Confirm(ctx context.Context, title, body, yesLabel, noLabel string) bool {
+	if h.app == nil {
+		return false
+	}
+	return h.app.askConfirm(ctx, title, body, yesLabel, noLabel)
+}
+
+func (h tuiUIHost) EffectiveBudget(slot string) int {
+	if h.app == nil {
+		return 4096
+	}
+	return h.app.ctxForSlot(slot).effectiveBudget()
+}
+
+func (h tuiUIHost) ActiveSlot() string {
+	if h.app == nil {
+		return "M1"
+	}
+	return h.app.activeModelSlot()
+}
+
 

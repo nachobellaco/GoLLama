@@ -265,7 +265,41 @@
     .cat-web { background: rgba(52, 211, 153, 0.15); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.3); }
     .cat-sandbox { background: rgba(251, 113, 133, 0.15); color: #fb7185; border: 1px solid rgba(251, 113, 133, 0.3); }
     .cat-modelos { background: rgba(96, 165, 250, 0.15); color: #60a5fa; border: 1px solid rgba(96, 165, 250, 0.3); }
+    .cat-nucleo { background: rgba(45, 212, 191, 0.15); color: #2dd4bf; border: 1px solid rgba(45, 212, 191, 0.3); }
     .cat-sistema { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.3); }
+
+    .env-section {
+      margin-top: 28px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 24px;
+    }
+    .env-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .env-header h2 {
+      font-size: 16px;
+      color: #2dd4bf;
+    }
+    .env-pre {
+      background: #090d16;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #cbd5e1;
+      overflow-x: auto;
+      max-height: 360px;
+      line-height: 1.5;
+      white-space: pre;
+    }
 
     .card-desc {
       font-size: 13.5px;
@@ -435,6 +469,7 @@
           <button class="filter-btn" data-category="web">Web &amp; Archivos</button>
           <button class="filter-btn" data-category="sandbox">Sandbox &amp; Auditoría</button>
           <button class="filter-btn" data-category="modelos">Modelos &amp; Contexto</button>
+          <button class="filter-btn" data-category="nucleo">Núcleo &amp; .env</button>
           <button class="filter-btn" data-category="sistema">Sesiones &amp; Sistema</button>
         </div>
       </div>
@@ -447,24 +482,32 @@
     <section class="banner">
       <div class="banner-title">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
-        Rutas Clave del Entorno Local GoLlama
+        Arquitectura Desacoplada y Rutas Clave de GoLlama
       </div>
       <div class="banner-grid">
         <div class="banner-item">
+          <strong>Núcleo de Conexiones (Hub)</strong>
+          <code>internal/core/hub.go</code> — exporta Config, clientes M1/M2/Embed, Memoria, Verdad y contrato <code>UIHost</code>.
+        </div>
+        <div class="banner-item">
+          <strong>Registro de Herramientas</strong>
+          <code>internal/tools/registry.go</code> — agrega módulos nuevos aquí sin tocar <code>core</code> ni <code>tui</code>.
+        </div>
+        <div class="banner-item">
+          <strong>Prompts y Variables (.env)</strong>
+          <code>.env.example</code> — todos los prompts y límites viven fuera del código; aplica cambios con <code>/recargar</code>.
+        </div>
+        <div class="banner-item">
           <strong>Carpeta Segura (Sandbox)</strong>
-          <code>./sandbox/</code> — scripts ejecutables (.lua, .py, .go, .sh).
+          <code>./sandbox/</code> — scripts ejecutables (.lua, .py, .go, .sh, .js, .ts).
         </div>
         <div class="banner-item">
           <strong>Memoria de Notas y Errores</strong>
           <code>data/errors_memory.json</code> — lecciones confirmadas por el usuario.
         </div>
         <div class="banner-item">
-          <strong>Memoria de Verdad SQLite</strong>
-          <code>data/verdad/verdad_001.db</code> — volúmenes de 5 MB con rotación auto.
-        </div>
-        <div class="banner-item">
-          <strong>Sesiones y Exportaciones</strong>
-          <code>data/sessions/</code> y <code>data/exports/ultimo_chat.txt</code>.
+          <strong>Verdad SQLite (5 MB c/u)</strong>
+          <code>data/verdad/verdad_001.db</code> — rotación automática por volumen.
         </div>
       </div>
     </section>
@@ -473,6 +516,62 @@
     <div class="grid" id="commandGrid">
       <!-- Los comandos se renderizan aquí dinámicamente -->
     </div>
+
+    <!-- Plantilla .env exportada -->
+    <section class="env-section">
+      <div class="env-header">
+        <div>
+          <h2>Plantilla .env exportada (conexiones, contexto y prompts fuera del código)</h2>
+          <p class="subtitle">Cópiala como <code>gollama/.env</code>, edita tus valores y ejecuta <code>/recargar</code> dentro de GoLlama sin recompilar.</p>
+        </div>
+        <button class="copy-btn" onclick="copyText(document.getElementById('envTemplate').textContent, this)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+          Copiar plantilla .env
+        </button>
+      </div>
+      <pre class="env-pre" id="envTemplate"># Núcleo y rutas
+GOLLAMA_MODE=tui
+GOLLAMA_ADDR=:8081
+GOLLAMA_DATA_DIR=./data
+GOLLAMA_WEB_MAX_RESULTS=5
+GOLLAMA_PROFILE=charla
+
+# Conexiones y contexto real (el tope real lo fija llama-server con -c)
+LLAMA_URL=http://127.0.0.1:8080
+LLAMA_API_KEY=
+GOLLAMA_CTX_SIZE=4096
+MULTI_MODEL_ENABLED=false
+LLAMA_CODE_URL=http://127.0.0.1:8082
+EMBED_ENABLED=true
+EMBED_URL=http://127.0.0.1:8083
+EMBED_MODEL=nomic-embed-text
+
+# Perfiles (CHARLA / PROGRAMADOR / AGENTE)
+CHARLA_SYSTEM="Eres un asistente local amable, claro y directo. Responde siempre en español. Si hay hechos confirmados del usuario en memoria, úsalos exactamente sin inventar datos distintos."
+PROGRAMADOR_SYSTEM="Eres un ingeniero de software senior experto en Go, llama.cpp y arquitectura limpia. Responde en español con código completo, idiomático, seguro y sin rodeos. Explica solo lo esencial y evita repetir errores guardados en memoria."
+AGENTE_SYSTEM="Eres un agente técnico preciso y metódico. Responde en español en pasos breves y accionables. Verifica la memoria cuando corresponda, usa buscar_web o leer_pagina si el usuario pide datos externos o una URL, propón guardar errores con solución usando guardar_error (nunca sin confirmación del usuario) y jamás inventes hechos ni resultados."
+
+# Prompts internos fuera del código Go (usa \n para saltos de línea)
+PROMPT_COMPACT_SYSTEM="Eres un sintetizador preciso de conversaciones. Conserva rutas, nombres, errores resueltos y decisiones."
+PROMPT_COMPACT_USER="Resume en español (máximo 8 viñetas muy concretas) los hechos clave, decisiones técnicas, archivos mencionados y resultados de esta conversación previa. No inventes datos:"
+PROMPT_PLANNER_RULES="Divide el objetivo del usuario en 2 a 4 tareas reales y concretas (NO uses frases genéricas ni copies ejemplos).\nResponde solo con una línea por tarea usando el separador | (sin saludos ni explicaciones):\nTAREA 1 | programador | nombre.ext | redactar el código concreto\nReglas: en la segunda columna escribe exactamente 'programador' (código/scripts) o 'agente' (análisis/revisión). En la tercera columna escribe el nombre real exacto del archivo si aplica (o '-' si no aplica). En la cuarta columna escribe la acción específica."
+PROMPT_PLANNER_EXHAUSTIVE="Este es un PLAN DE REVISIÓN EXHAUSTIVO: incluye un paso de ejecución/auditoría que cuente cuántos casos pasaron y cuántos fallaron, liste cada caso fallido exacto, y un paso final de verificación limpia."
+PROMPT_REVIEW_RULES="Instrucciones OBLIGATORIAS de revisión:\n- Empieza EXACTAMENTE con 'VEREDICTO: OK' (solo si cada caso en la salida real coincide exactamente con el objetivo) o 'VEREDICTO: FALLO' (si algún caso está mal, falta o no hubo asserts reales).\n- Compara línea por línea la salida real con cada caso pedido en el objetivo.\n- NO inventes código nuevo ni supongas resultados que no aparezcan en la salida real."
+PROMPT_VERIFY_RULES="Requisito de verificación automática:\n- Incluye comprobaciones reales con el resultado esperado de cada caso (assert / unittest / testing / node:assert).\n- Imprime '[OK] &lt;caso&gt;' por cada caso correcto y '[FAIL] &lt;caso&gt;' si alguno no coincide, terminando con exit != 0 si hay algún fallo.\n- Revisa cuidadosamente las condiciones booleanas (no encadenes 'elif not isinstance(...)' mutuamente excluyentes)."
+PROMPT_WEB_INSTRUCTIONS="INSTRUCCIONES PARA RESPONDER CON EXACTITUD:\n1. Si el usuario pregunta qué temas aborda la página, enumera de forma ordenada los temas listados arriba.\n2. Si el usuario pide citar los ejemplos encontrados en cada tema, reproduce con fidelidad los bloques de código exactos indicando su número de ejemplo y sección.\n3. Si el usuario indica guardar un ejemplo, sugiérele el comando para guardarlo citando esta URL de procedencia (ej: /web guardar &lt;#ejemplo&gt; o /guardar archivo sandbox/&lt;nombre&gt;).\n4. Basa todas tus explicaciones estrictamente en esta fuente fiable."
+PROMPT_QUICK_RESUME="Resume en español los puntos clave y acuerdos de esta conversación en máximo 5 viñetas."
+PROMPT_QUICK_ERROR="Revisa el último error o aviso de esta conversación y dime la causa exacta y la solución paso a paso."
+PROMPT_QUICK_OPTIMIZE="Analiza el último código que vimos y propón cómo optimizarlo en claridad, seguridad y rendimiento."
+
+# Sandbox y bucle
+SANDBOX_ENABLED=false
+SANDBOX_DIR=./sandbox
+SANDBOX_TIMEOUT_SEC=20
+SANDBOX_MAX_OUTPUT_CHARS=4000
+SANDBOX_ALLOWED_EXT=.sh,.py,.go,.js,.ts,.lua
+AGENT_MAX_LOOPS=5
+AGENT_SLEEP_SEC=3</pre>
+    </section>
 
   </main>
 
@@ -914,6 +1013,110 @@
         desc: "Reinicia la vista del chat y restablece los contadores de contexto de M1 y M2 a cero.",
         example: "/reset",
         notes: "Alias: /restablecer."
+      },
+      {
+        cmd: "/verdad fecha <rango>",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Filtra las lecciones de la Verdad SQLite por periodo temporal.",
+        example: "/verdad fecha semana",
+        notes: "Valores: hoy | semana | mes | todas."
+      },
+      {
+        cmd: "/verdad borrar <id>",
+        cat: "verdad",
+        catLabel: "Verdad",
+        desc: "Elimina un registro concreto de la base de Verdad SQLite por su ID.",
+        example: "/verdad borrar vrd-1234",
+        notes: "También puedes gestionar votos (+Sirvió/-Mal) e historial desde el panel /verdad."
+      },
+      {
+        cmd: "/sandbox mejorar <arch> [orden]",
+        cat: "sandbox",
+        catLabel: "Sandbox",
+        desc: "Pide al modelo proponer una mejora sobre un script mostrando diff antes de sobrescribir.",
+        example: "/sandbox mejorar test.lua agrega validacion de tipos",
+        notes: "Mantiene respaldo automático .bak para deshacer si no convence."
+      },
+      {
+        cmd: "/sandbox env | py | go",
+        cat: "sandbox",
+        catLabel: "Sandbox",
+        desc: "Gestiona entornos aislados de Python (.venv/pip) y Go (init/get/tidy/vet/test/build) dentro del sandbox.",
+        example: "/sandbox go vet",
+        notes: "Configura espejos opcionales con PYTHON_PIP_* o GO_* en .env."
+      },
+      {
+        cmd: "/ejecutar [--pasos N] [script]",
+        cat: "sandbox",
+        catLabel: "Ejecución",
+        desc: "Ejecuta el bucle controlado del planificador o repara un script paso a paso pidiendo confirmación.",
+        example: "/ejecutar --pasos 4 test.lua",
+        notes: "Atajo rápido: Tecla F6. Respeta AGENT_MAX_LOOPS y AGENT_SLEEP_SEC de .env."
+      },
+      {
+        cmd: "/plan limpiar",
+        cat: "sandbox",
+        catLabel: "Planes",
+        desc: "Limpia el plan de tareas guardado en data/current_plan.json.",
+        example: "/plan limpiar",
+        notes: "Usa /plan solo para inspeccionar el plan actual sin borrarlo."
+      },
+      {
+        cmd: "/ctx [M1|M2] <n>",
+        cat: "modelos",
+        catLabel: "Contexto",
+        desc: "Consulta o ajusta el presupuesto local de contexto para M1 o M2 sin superar el n_ctx real de llama-server.",
+        example: "/ctx M1 4096",
+        notes: "Si llama-server arrancó con -c 4096, subirlo a 8192 exige reiniciar el servidor con -c 8192."
+      },
+      {
+        cmd: "/models",
+        cat: "modelos",
+        catLabel: "Modelos",
+        desc: "Consulta y lista los modelos disponibles reportados por /v1/models del servidor activo.",
+        example: "/models",
+        notes: "Diferente de /modelos (que abre el panel de estado de los 3 puertos)."
+      },
+      {
+        cmd: "/herramientas [on|off <1-4|todas>]",
+        cat: "nucleo",
+        catLabel: "Núcleo",
+        desc: "Abre el panel de ahorro de tokens o activa/apaga individualmente cada herramienta automática.",
+        example: "/herramientas off 3",
+        notes: "1:guardar_error · 2:buscar_errores · 3:buscar_web · 4:leer_pagina. Atajo: F3."
+      },
+      {
+        cmd: "/modulos",
+        cat: "nucleo",
+        catLabel: "Núcleo",
+        desc: "Lista los módulos desacoplados conectados al registro central (internal/tools/registry.go).",
+        example: "/modulos",
+        notes: "Alias: /modules, /plugins. Muestra qué herramientas operan sobre core.Hub y core.UIHost."
+      },
+      {
+        cmd: "/env",
+        cat: "nucleo",
+        catLabel: "Núcleo",
+        desc: "Muestra todas las conexiones exportadas por el núcleo (M1/M2/Embed/Memoria/Verdad/Sandbox) y los prompts cargados desde .env.",
+        example: "/env",
+        notes: "Alias: /prompts. Verifica tamaños reales de los prompts externos antes de recargar."
+      },
+      {
+        cmd: "/ajustes",
+        cat: "nucleo",
+        catLabel: "Núcleo",
+        desc: "Abre el panel en vivo de temperatura, MaxTok, tope real CTX (srv), timeout sandbox y botones rápidos.",
+        example: "/ajustes",
+        notes: "Los prompts de botones rápidos se editan con PROMPT_QUICK_* en .env."
+      },
+      {
+        cmd: "/restablecer",
+        cat: "sistema",
+        catLabel: "Sistema",
+        desc: "Restablece perfiles y parámetros a los valores iniciales de charla y limpia contadores.",
+        example: "/restablecer",
+        notes: "Útil para volver a un estado limpio tras cambiar ajustes en vivo."
       },
       {
         cmd: "/salir",

@@ -123,14 +123,14 @@ func (a *app) startCompactContext(reason string) {
 		for _, m := range older {
 			fmt.Fprintf(&transcript, "[%s]: %s\n", m.Role, truncateOneLine(m.Content, 360))
 		}
-		compPrompt := "Resume en español (máximo 8 viñetas muy concretas) los hechos clave, decisiones técnicas, archivos mencionados y resultados de esta conversación previa. No inventes datos:\n\n" + transcript.String()
+		compPrompt := cfgSnapshot.Prompts.CompactUser + "\n\n" + transcript.String()
 		beforeTok := 0
 		for _, m := range histSnap {
 			beforeTok += estimateTokens(m.Content) + 4
 		}
 
 		reqMsgs := []llama.Message{
-			{Role: "system", Content: "Eres un sintetizador preciso de conversaciones. Conserva rutas, nombres, errores resueltos y decisiones."},
+			{Role: "system", Content: cfgSnapshot.Prompts.CompactSystem},
 			{Role: "user", Content: compPrompt},
 		}
 		client := a.router.primary
@@ -339,11 +339,11 @@ func (a *app) runQuickPrompt(kind string) {
 	a.scrollLines = 0
 	switch kind {
 	case "resume":
-		a.handleSubmit("Resume en español los puntos clave y acuerdos de esta conversación en máximo 5 viñetas.")
+		a.handleSubmit(a.cfg.Prompts.QuickResume)
 	case "error":
-		a.handleSubmit("Revisa el último error o aviso de esta conversación y dime la causa exacta y la solución paso a paso.")
+		a.handleSubmit(a.cfg.Prompts.QuickError)
 	case "optimize":
-		a.handleSubmit("Analiza el último código que vimos y propón cómo optimizarlo en claridad, seguridad y rendimiento.")
+		a.handleSubmit(a.cfg.Prompts.QuickOptimize)
 	case "review":
 		a.refreshSandboxScripts()
 		if a.selectedScript == "" {

@@ -68,6 +68,51 @@ type Config struct {
 	AgentSleepSec         int                `json:"agent_sleep_sec"`
 	Profile               string             `json:"profile"`
 	Profiles              map[string]Profile `json:"profiles"`
+	Prompts               PromptsConfig      `json:"prompts"`
+}
+
+// PromptsConfig almacena las instrucciones y plantillas de prompts configurables desde .env.
+type PromptsConfig struct {
+	CompactSystem     string `json:"compact_system"`
+	CompactUser       string `json:"compact_user"`
+	PlannerRules      string `json:"planner_rules"`
+	PlannerExhaustive string `json:"planner_exhaustive"`
+	ReviewRules       string `json:"review_rules"`
+	VerifyRules       string `json:"verify_rules"`
+	WebInstructions   string `json:"web_instructions"`
+	QuickResume       string `json:"quick_resume"`
+	QuickError        string `json:"quick_error"`
+	QuickOptimize     string `json:"quick_optimize"`
+}
+
+// DefaultPrompts devuelve los prompts base usados si no se sobreescriben en .env.
+func DefaultPrompts() PromptsConfig {
+	return PromptsConfig{
+		CompactSystem: "Eres un sintetizador preciso de conversaciones. Conserva rutas, nombres, errores resueltos y decisiones.",
+		CompactUser:   "Resume en español (máximo 8 viñetas muy concretas) los hechos clave, decisiones técnicas, archivos mencionados y resultados de esta conversación previa. No inventes datos:",
+		PlannerRules: "Divide el objetivo del usuario en 2 a 4 tareas reales y concretas (NO uses frases genéricas ni copies ejemplos)." +
+			"\nResponde solo con una línea por tarea usando el separador | (sin saludos ni explicaciones):" +
+			"\nTAREA 1 | programador | nombre.ext | redactar el código concreto" +
+			"\nReglas: en la segunda columna escribe exactamente 'programador' (código/scripts) o 'agente' (análisis/revisión)." +
+			" En la tercera columna escribe el nombre real exacto del archivo si aplica (o '-' si no aplica). En la cuarta columna escribe la acción específica.",
+		PlannerExhaustive: "Este es un PLAN DE REVISIÓN EXHAUSTIVO: incluye un paso de ejecución/auditoría que cuente cuántos casos pasaron y cuántos fallaron, liste cada caso fallido exacto, y un paso final de verificación limpia.",
+		ReviewRules: "Instrucciones OBLIGATORIAS de revisión:\n" +
+			"- Empieza EXACTAMENTE con 'VEREDICTO: OK' (solo si cada caso en la salida real coincide exactamente con el objetivo) o 'VEREDICTO: FALLO' (si algún caso está mal, falta o no hubo asserts reales).\n" +
+			"- Compara línea por línea la salida real con cada caso pedido en el objetivo.\n" +
+			"- NO inventes código nuevo ni supongas resultados que no aparezcan en la salida real.",
+		VerifyRules: "Requisito de verificación automática:\n" +
+			"- Incluye comprobaciones reales con el resultado esperado de cada caso (assert / unittest / testing / node:assert).\n" +
+			"- Imprime '[OK] <caso>' por cada caso correcto y '[FAIL] <caso>' si alguno no coincide, terminando con exit != 0 si hay algún fallo.\n" +
+			"- Revisa cuidadosamente las condiciones booleanas (no encadenes 'elif not isinstance(...)' mutuamente excluyentes).",
+		WebInstructions: "INSTRUCCIONES PARA RESPONDER CON EXACTITUD:" +
+			"\n1. Si el usuario pregunta qué temas aborda la página, enumera de forma ordenada los temas listados arriba." +
+			"\n2. Si el usuario pide citar los ejemplos encontrados en cada tema, reproduce con fidelidad los bloques de código exactos indicando su número de ejemplo y sección." +
+			"\n3. Si el usuario indica guardar un ejemplo, sugiérele el comando para guardarlo citando esta URL de procedencia (ej: /web guardar <#ejemplo> o /guardar archivo sandbox/<nombre>)." +
+			"\n4. Basa todas tus explicaciones estrictamente en esta fuente fiable.",
+		QuickResume:   "Resume en español los puntos clave y acuerdos de esta conversación en máximo 5 viñetas.",
+		QuickError:    "Revisa el último error o aviso de esta conversación y dime la causa exacta y la solución paso a paso.",
+		QuickOptimize: "Analiza el último código que vimos y propón cómo optimizarlo en claridad, seguridad y rendimiento.",
+	}
 }
 
 // DefaultProfiles devuelve los valores iniciales de fábrica para cada perfil.
@@ -368,6 +413,23 @@ func buildFromEnv(envFile string, loaded bool) Config {
 		AgentSleepSec:         agentSleepSec,
 		Profile:               activeProfile,
 		Profiles:              profiles,
+		Prompts:               loadPromptsFromEnv(),
+	}
+}
+
+func loadPromptsFromEnv() PromptsConfig {
+	d := DefaultPrompts()
+	return PromptsConfig{
+		CompactSystem:     envOr("PROMPT_COMPACT_SYSTEM", d.CompactSystem),
+		CompactUser:       envOr("PROMPT_COMPACT_USER", d.CompactUser),
+		PlannerRules:      envOr("PROMPT_PLANNER_RULES", d.PlannerRules),
+		PlannerExhaustive: envOr("PROMPT_PLANNER_EXHAUSTIVE", d.PlannerExhaustive),
+		ReviewRules:       envOr("PROMPT_REVIEW_RULES", d.ReviewRules),
+		VerifyRules:       envOr("PROMPT_VERIFY_RULES", d.VerifyRules),
+		WebInstructions:   envOr("PROMPT_WEB_INSTRUCTIONS", d.WebInstructions),
+		QuickResume:       envOr("PROMPT_QUICK_RESUME", d.QuickResume),
+		QuickError:        envOr("PROMPT_QUICK_ERROR", d.QuickError),
+		QuickOptimize:     envOr("PROMPT_QUICK_OPTIMIZE", d.QuickOptimize),
 	}
 }
 

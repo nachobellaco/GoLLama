@@ -1,0 +1,175 @@
+package core
+
+import (
+	"context"
+	"strings"
+	"sync"
+
+	"github.com/usuario/gollama/internal/config"
+	"github.com/usuario/gollama/internal/llama"
+	"github.com/usuario/gollama/internal/memory"
+	"github.com/usuario/gollama/internal/planner"
+	"github.com/usuario/gollama/internal/truth"
+)
+
+// Hub exporta todas las conexiones y servicios centrales que las herramientas
+// necesitan para funcionar sin depender de la interfaz (TUI).
+type Hub struct {
+	Config        *config.Config
+	PrimaryClient *llama.Client
+	CodeClient    *llama.Client
+	EmbedClient   *llama.Client
+	Memory        *memory.Store
+	Truth         *truth.Store
+	Planner       *planner.Store
+}
+
+// RefreshClients actualiza las referencias de clientes cuando cambia .env o se activa Multi-modelo.
+func (h *Hub) RefreshClients(primary, code, embed *llama.Client) {
+	if h == nil {
+		return
+	}
+	h.PrimaryClient = primary
+	h.CodeClient = code
+	h.EmbedClient = embed
+}
+
+// UIHost es el contrato que la interfaz exporta hacia las herramientas desacopladas.
+// Permite registrar logs, eventos, consumo de tokens y pedir confirmaciones [S/N]
+// sin acoplar ninguna herramienta a los detalles internos de tui.go.
+type UIHost interface {
+	Log(level string, text string)
+	LogEvent(tag string, detail string)
+	AddTokens(slot string, tokens int)
+	Confirm(ctx context.Context, title, body, yesLabel, noLabel string) bool
+	EffectiveBudget(slot string) int
+	ActiveSlot() string
+}
+
+// CommandHelp describe un comando expuesto por un módulo para el menú de Ayuda.
+type CommandHelp struct {
+	Group   string
+	Syntax  string
+	Example string
+	Summary string
+}
+
+// ToolModule define el contrato único que debe cumplir cualquier herramienta
+// conectada al núcleo GoLlama.
+type ToolModule interface {
+	ID() string
+	Title() string
+	Group() string
+	Description() string
+	Commands() []CommandHelp
+	LLMTools() []llama.Tool
+	HandleCommand(ctx context.Context, host UIHost, hub *Hub, prompt string) (handled bool, err error)
+	ExecuteToolCall(ctx context.Context, host UIHost, hub *Hub, call llama.ToolCall) (handled bool, output string, err error)
+}
+
+// Registry almacena los módulos de herramientas conectados al núcleo.
+// Agregar una herramienta nueva solo requiere registrarla aquí sin tocar core ni tui.
+type Registry struct {
+	mu      sync.RWMutex
+	modules []ToolModule
+	byID    map[string]ToolModule
+}
+
+// NewRegistry crea un registro vacío de módulos de herramientas.
+func NewRegistry() *Registry {
+	return &Registry{
+		byID: make(map[string]ToolModule),
+	}
+}
+
+// Register añade (o reemplaza por ID) un módulo de herramienta en el registro.
+func (r *Registry) Register(mod ToolModule) {
+	if r == nil || mod == nil || strings.TrimSpace(mod.ID()) == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := mod.ID()
+	if _, exists := r.byID[id]; exists {
+		for i, existing := range r.modules {
+			if existing.ID() == id {
+				r.modules[i] = mod
+				break
+			}
+		}
+		r.byID[id] = mod
+		return
+	}
+	r.byID[id] = mod
+	r.modules = append(r.modules, mod)
+}
+
+// Modules devuelve una copia ordenada de los módulos registrados.
+func (r *Registry) Modules() []ToolModule {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]ToolModule, len(r.modules))
+	copy(out, r.modules)
+	return out
+}
+
+// AllHelp recopila la ayuda y ejemplos publicados por cada módulo registrado.
+func (r *Registry) AllHelp() []CommandHelp {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []CommandHelp
+	for _, mod := range r.modules {
+		out = append(out, mod.Commands()...)
+	}
+	return out
+}
+
+// AllLLMTools recopila las definiciones de herramientas compatibles con llama-server.
+func (r *Registry) AllLLMTools() []llama.Tool {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []llama.Tool
+	for _, mod := range r.modules {
+		out = append(out, mod.LLMTools()...)
+	}
+	return out
+}
+
+// DispatchCommand permite que cualquier módulo registrado intercepte y maneje su comando /.
+func (r *Registry) DispatchCommand(ctx context.Context, host UIHost, hub *Hub, prompt string) (handled bool, err error) {
+	if r == nil {
+		return false, nil
+	}
+	mods := r.Modules()
+	for _, mod := range mods {
+		ok, callErr := mod.HandleCommand(ctx, host, hub, prompt)
+		if ok {
+			return true, callErr
+		}
+	}
+	return false, nil
+}
+
+// DispatchToolCall delega una llamada tool_call del modelo al módulo que la declara.
+func (r *Registry) DispatchToolCall(ctx context.Context, host UIHost, hub *Hub, call llama.ToolCall) (handled bool, output string, err error) {
+	if r == nil {
+		return false, "", nil
+	}
+	mods := r.Modules()
+	for _, mod := range mods {
+		ok, out, callErr := mod.ExecuteToolCall(ctx, host, hub, call)
+		if ok {
+			return true, out, callErr
+		}
+	}
+	return false, "", nil
+}

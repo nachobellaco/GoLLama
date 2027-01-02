@@ -602,6 +602,12 @@ func FormatPageForPrompt(page PageContent) string {
 // FormatPageForPromptBudget formatea la URL extraída ajustándose a maxTotalChars (en runas) si es > 0,
 // priorizando siempre el índice de temas y ejemplos compactos para que quepan en n_ctx.
 func FormatPageForPromptBudget(page PageContent, maxTotalChars int) string {
+	return FormatPageForPromptBudgetWithInstructions(page, maxTotalChars, "")
+}
+
+// FormatPageForPromptBudgetWithInstructions permite sobreescribir el bloque final de instrucciones
+// desde la configuración (.env) sin dejar prompts fijos en el código.
+func FormatPageForPromptBudgetWithInstructions(page PageContent, maxTotalChars int, customInstructions string) string {
 	var head strings.Builder
 	fmt.Fprintf(&head, "=== FUENTE FIABLE DE CONOCIMIENTO ===\nURL: %s", page.URL)
 	if page.Title != "" {
@@ -618,11 +624,15 @@ func FormatPageForPromptBudget(page PageContent, maxTotalChars int) string {
 		topicsBlock.WriteString("\n")
 	}
 
-	instructions := "\n\nINSTRUCCIONES PARA RESPONDER CON EXACTITUD:" +
-		"\n1. Si el usuario pregunta qué temas aborda la página, enumera de forma ordenada los temas listados arriba." +
-		"\n2. Si el usuario pide citar los ejemplos encontrados en cada tema, reproduce con fidelidad los bloques de código exactos indicando su número de ejemplo y sección." +
-		"\n3. Si el usuario indica guardar un ejemplo, sugiérele el comando para guardarlo citando esta URL de procedencia (ej: /web guardar <#ejemplo> o /guardar archivo sandbox/<nombre>)." +
-		"\n4. Basa todas tus explicaciones estrictamente en esta fuente fiable."
+	instructions := strings.TrimSpace(customInstructions)
+	if instructions == "" {
+		instructions = "INSTRUCCIONES PARA RESPONDER CON EXACTITUD:" +
+			"\n1. Si el usuario pregunta qué temas aborda la página, enumera de forma ordenada los temas listados arriba." +
+			"\n2. Si el usuario pide citar los ejemplos encontrados en cada tema, reproduce con fidelidad los bloques de código exactos indicando su número de ejemplo y sección." +
+			"\n3. Si el usuario indica guardar un ejemplo, sugiérele el comando para guardarlo citando esta URL de procedencia (ej: /web guardar <#ejemplo> o /guardar archivo sandbox/<nombre>)." +
+			"\n4. Basa todas tus explicaciones estrictamente en esta fuente fiable."
+	}
+	instructions = "\n\n" + instructions
 
 	// Sin tope explícito: comportamiento completo.
 	if maxTotalChars <= 0 {
