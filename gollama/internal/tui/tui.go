@@ -865,7 +865,7 @@ func (a *app) handleInput(ev inputEvent) {
 		// Atajos rápidos cuando el panel de herramientas está abierto y el input está vacío.
 		if a.panel == panelTools && len(a.inputRunes) == 0 {
 			switch ev.r {
-			case '1', '2', '3', '4':
+			case '1', '2', '3', '4', '5', '6':
 				a.toggleToolByIndex(string(ev.r))
 				return
 			case 't', 'T':
@@ -1041,6 +1041,10 @@ func (a *app) executeAction(action string) {
 		a.toggleToolByIndex("3")
 	case "tool_4":
 		a.toggleToolByIndex("4")
+	case "tool_5":
+		a.toggleToolByIndex("5")
+	case "tool_6":
+		a.toggleToolByIndex("6")
 	case "tools_all_on":
 		a.cfg.SetAllTools(true)
 		a.logEvent("TOOL_TOGGLE", "todas=ON")
@@ -1312,6 +1316,10 @@ func (a *app) toggleToolByIndex(idx string) {
 		current = p.Tools.WebSearch
 	case "4":
 		current = p.Tools.FetchURL
+	case "5":
+		current = p.Tools.FileSearch
+	case "6":
+		current = p.Tools.Email
 	default:
 		return
 	}
@@ -1590,19 +1598,19 @@ func (a *app) profileSummaryLine() string {
 	if model == "" {
 		model = "por defecto"
 	}
-	activeTools := llama.ToolsFromNames(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL)
+	activeTools := llama.ToolsFromAll(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL, p.Tools.FileSearch, p.Tools.Email)
 	tokEst := llama.EstimateToolTokens(activeTools)
 	mc := a.ctxForSlot(a.activeModelSlot())
 	eff := mc.effectiveBudget()
 	rem := max(0, eff-mc.used)
-	return fmt.Sprintf("Perfil %s | modelo: %s | temp %.2f | max_tokens %d | herram %d/4 (~%d tok) | Ctx: %d/%d tok (sesión: %d)",
+	return fmt.Sprintf("Perfil %s | modelo: %s | temp %.2f | max_tokens %d | herram %d/6 (~%d tok) | Ctx: %d/%d tok (sesión: %d)",
 		p.Label, model, p.Temperature, p.MaxTokens, p.ActiveToolsCount(), tokEst, rem, eff, a.sessionTokens)
 }
 
 func (a *app) handleToolsCommand(rest string) {
 	parts := strings.Fields(strings.ToLower(rest))
 	if len(parts) < 2 || (parts[0] != "on" && parts[0] != "off") {
-		a.addLog(msgWarn, "Uso: /herramientas | /herramientas on <1-4|nombre|todas> | /herramientas off <1-4|nombre|todas>")
+		a.addLog(msgWarn, "Uso: /herramientas | /herramientas on <1-6|nombre|todas> | /herramientas off <1-6|nombre|todas>")
 		return
 	}
 	enable := parts[0] == "on"
@@ -1610,7 +1618,7 @@ func (a *app) handleToolsCommand(rest string) {
 	if target == "todas" || target == "all" {
 		a.cfg.SetAllTools(enable)
 	} else if !a.cfg.SetTool(target, enable) {
-		a.addLog(msgWarn, "Herramienta no válida. Usa 1-4, guardar_error, buscar_errores, buscar_web, leer_pagina o todas.")
+		a.addLog(msgWarn, "Herramienta no válida. Usa 1-6, guardar_error, buscar_errores, buscar_web, leer_pagina, buscar_en_archivos, preparar_correo o todas.")
 		return
 	}
 	a.panel = panelTools
@@ -1775,7 +1783,7 @@ func (a *app) startChatTurn(prompt string) {
 		var tools []llama.Tool
 		if !forceNoTools {
 			t := active.Tools
-			tools = llama.ToolsFromNames(t.SaveError, t.SearchMemory, t.WebSearch, t.FetchURL)
+			tools = llama.ToolsFromAll(t.SaveError, t.SearchMemory, t.WebSearch, t.FetchURL, t.FileSearch, t.Email)
 		}
 
 		start := time.Now()
@@ -1943,6 +1951,16 @@ func (a *app) startChatTurn(prompt string) {
 				case "leer_pagina":
 					if !active.Tools.FetchURL {
 						toolOutput = "Herramienta leer_pagina desactivada por el usuario."
+						allowed = false
+					}
+				case "buscar_en_archivos":
+					if !active.Tools.FileSearch {
+						toolOutput = "Herramienta buscar_en_archivos desactivada por el usuario."
+						allowed = false
+					}
+				case "preparar_correo":
+					if !active.Tools.Email {
+						toolOutput = "Herramienta preparar_correo desactivada por el usuario."
 						allowed = false
 					}
 				}
@@ -2350,7 +2368,7 @@ func (a *app) render() {
 	if a.cfg.SandboxEnabled {
 		sb = "ON"
 	}
-	headerText := fmt.Sprintf(" GoLlama TUI | %s | %s %s %s | SB:%s | H:%d/4",
+	headerText := fmt.Sprintf(" GoLlama TUI | %s | %s %s %s | SB:%s | H:%d/6",
 		p.Label, m1Dot, m2Dot, eDot, sb, p.ActiveToolsCount())
 	if a.busy && a.busyStatus != "" {
 		headerText += " | " + a.busyStatus
@@ -2764,13 +2782,13 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 
 	case panelTools:
 		p := a.cfg.ActiveProfile()
-		allTools := llama.ToolsFromNames(true, true, true, true)
-		activeTools := llama.ToolsFromNames(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL)
+		allTools := llama.ToolsFromAll(true, true, true, true, true, true)
+		activeTools := llama.ToolsFromAll(p.Tools.SaveError, p.Tools.SearchMemory, p.Tools.WebSearch, p.Tools.FetchURL, p.Tools.FileSearch, p.Tools.Email)
 		fullCost := llama.EstimateToolTokens(allTools)
 		activeCost := llama.EstimateToolTokens(activeTools)
 		saved := max(0, fullCost-activeCost)
 
-		writeLine(ansiBold+ansiFgCyan, fmt.Sprintf("HERRAMIENTAS (%s) — clic o teclas 1-4 · [t] todas ON · [n] todas OFF · [Esc] volver", p.Label))
+		writeLine(ansiBold+ansiFgCyan, fmt.Sprintf("HERRAMIENTAS (%s) — clic o teclas 1-6 · [t] todas ON · [n] todas OFF · [Esc] volver", p.Label))
 		writeLine(ansiFgMuted, "")
 
 		items := []struct {
@@ -2780,10 +2798,12 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			desc string
 			cost int
 		}{
-			{"1", "guardar_error", p.Tools.SaveError, "Proponer guardar errores/notas (pide confirmación)", llama.EstimateToolTokens(llama.ToolsFromNames(true, false, false, false))},
-			{"2", "buscar_errores", p.Tools.SearchMemory, "Buscar en memoria antes de responder", llama.EstimateToolTokens(llama.ToolsFromNames(false, true, false, false))},
-			{"3", "buscar_web", p.Tools.WebSearch, "Permitir búsquedas automáticas en internet", llama.EstimateToolTokens(llama.ToolsFromNames(false, false, true, false))},
-			{"4", "leer_pagina", p.Tools.FetchURL, "Permitir leer una URL pública indicada", llama.EstimateToolTokens(llama.ToolsFromNames(false, false, false, true))},
+			{"1", "guardar_error", p.Tools.SaveError, "Proponer guardar errores/notas (pide confirmación)", llama.EstimateToolTokens(llama.ToolsFromAll(true, false, false, false, false, false))},
+			{"2", "buscar_errores", p.Tools.SearchMemory, "Buscar en memoria antes de responder", llama.EstimateToolTokens(llama.ToolsFromAll(false, true, false, false, false, false))},
+			{"3", "buscar_web", p.Tools.WebSearch, "Permitir búsquedas automáticas en internet", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, true, false, false, false))},
+			{"4", "leer_pagina", p.Tools.FetchURL, "Permitir leer una URL pública indicada", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, true, false, false))},
+			{"5", "buscar_en_archivos", p.Tools.FileSearch, "Buscar texto local (internal/filesearch/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, true, false))},
+			{"6", "preparar_correo", p.Tools.Email, "Preparar/enviar correo SMTP con [S/N] (internal/email/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, false, true))},
 		}
 		for _, it := range items {
 			rowNum := startRow + linesDrawn
@@ -2793,13 +2813,13 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 				st = "[ON ]"
 				col = ansiFgGreen
 			}
-			line := fmt.Sprintf("[%s] %s %-15s (~%d tok) - %s", it.num, st, it.key, it.cost, it.desc)
+			line := fmt.Sprintf("[%s] %s %-18s (~%d tok) - %s", it.num, st, it.key, it.cost, it.desc)
 			writeLine(col, line)
 			a.buttons = append(a.buttons, btnRect{x1: 1, x2: width, y: rowNum, action: "tool_" + it.num})
 		}
 
 		writeLine(ansiFgMuted, "")
-		writeLine(ansiFgWhite, fmt.Sprintf("Activas: %d/4 · Costo aprox.: ~%d tok/turno · Ahorro: ~%d tok/turno", p.ActiveToolsCount(), activeCost, saved))
+		writeLine(ansiFgWhite, fmt.Sprintf("Activas: %d/6 · Costo aprox.: ~%d tok/turno · Ahorro: ~%d tok/turno", p.ActiveToolsCount(), activeCost, saved))
 		if linesDrawn < height {
 			rowNum := startRow + linesDrawn
 			out.WriteString(ansiBgPanel + " ")
@@ -2988,7 +3008,7 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiBold + ansiFgYellow, "NÚCLEO, INTERFAZ, MODELOS Y TOKENS"},
 			{ansiFgWhite, "/modelos -> panel 3 modelos | /modelos 3 on|off | on|off | embed on|off"},
 			{ansiFgWhite, "/models -> lista modelos reportados por el servidor activo"},
-			{ansiFgWhite, "/herramientas [on|off <1-4|todas>] -> ahorro de tokens (F3)"},
+			{ansiFgWhite, "/herramientas [on|off <1-6|todas>] -> ahorro de tokens (F3)"},
 			{ansiFgWhite, "/ctx [M1|M2] <n> -> CTX real por modelo  |  Ej: /ctx M2 4096"},
 			{ansiFgWhite, "/compactar -> resume turnos viejos  |  /sesiones -> guardar/reanudar chats"},
 			{ansiFgWhite, "/ajustes -> temp, maxtok, prompts clic  |  /perfil charla|programador|agente"},
@@ -3052,7 +3072,7 @@ func (a *app) exportChat() {
 	fmt.Fprintf(&sb, "Perfil: %s (%s)\n", p.Label, a.cfg.ResolveProfileURL(p.Name))
 	fmt.Fprintf(&sb, "3 Modelos: %s (Multi=%v, Embed=%v)\n", m3State, a.cfg.MultiModelEnabled, a.cfg.EmbedEnabled)
 	fmt.Fprintf(&sb, "Sandbox: %s (%s)\n", sbState, a.cfg.SandboxDir)
-	fmt.Fprintf(&sb, "Herramientas activas: %d/4\n", p.ActiveToolsCount())
+	fmt.Fprintf(&sb, "Herramientas activas: %d/6\n", p.ActiveToolsCount())
 	fmt.Fprintf(&sb, "Contexto M1 (%s): %d/%d tok disp. (usados: %d)\n",
 		shortHostPort(a.cfg.LlamaURL), a.ctxM1.remaining(), a.ctxM1.effectiveBudget(), a.ctxM1.used)
 	fmt.Fprintf(&sb, "Contexto M2 (%s): %d/%d tok disp. (usados: %d)\n",

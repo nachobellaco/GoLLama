@@ -1087,12 +1087,12 @@ AGENT_SLEEP_SEC=3</pre>
         notes: "Diferente de /modelos (que abre el panel de estado de los 3 puertos)."
       },
       {
-        cmd: "/herramientas [on|off <1-4|todas>]",
+        cmd: "/herramientas [on|off <1-6|todas>]",
         cat: "nucleo",
         catLabel: "Núcleo",
         desc: "Abre el panel de ahorro de tokens o activa/apaga individualmente cada herramienta automática.",
-        example: "/herramientas off 3",
-        notes: "1:guardar_error · 2:buscar_errores · 3:buscar_web · 4:leer_pagina. Atajo: F3."
+        example: "/herramientas on 5",
+        notes: "1:guardar_error · 2:buscar_errores · 3:buscar_web · 4:leer_pagina · 5:buscar_en_archivos · 6:preparar_correo. Atajo: F3."
       },
       {
         cmd: "/modulos",
@@ -1124,7 +1124,7 @@ AGENT_SLEEP_SEC=3</pre>
         catLabel: "Archivos",
         desc: "Localiza archivos por nombre o patrón glob (*.go, *.lua, etc.) con tamaño en bytes.",
         example: "/buscar_archivo *.lua sandbox",
-        notes: "Alias: /find. Módulo desacoplado internal/tools/mod_grep.go."
+        notes: "Alias: /find. Motor en internal/filesearch/search.go (herramienta #5 en F3)."
       },
       {
         cmd: "/correo [estado|borrador|borradores|prueba|enviar]",
@@ -1132,7 +1132,7 @@ AGENT_SLEEP_SEC=3</pre>
         catLabel: "Núcleo",
         desc: "Gestiona borradores locales y envío seguro de correos SMTP/TLS configurado en .env.",
         example: "/correo enviar ana@ejemplo.com | Estado | Todo listo",
-        notes: "Variables: SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_TLS_MODE. Siempre pide [S/N]."
+        notes: "Motor en internal/email/smtp.go (herramienta #6 en F3). Variables SMTP_* en .env. Siempre pide [S/N]."
       },
       {
         cmd: "/ajustes",

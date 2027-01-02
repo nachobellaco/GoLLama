@@ -181,13 +181,80 @@ func WebTools() []Tool {
 	}
 }
 
-// AvailableTools combina herramientas de memoria y web según el perfil activo.
-func AvailableTools(enableMemory, enableWeb bool) []Tool {
-	return ToolsFromNames(enableMemory, enableMemory, enableWeb, enableWeb)
+// FileSearchTools declara la herramienta para buscar texto literal en archivos locales.
+func FileSearchTools() []Tool {
+	return []Tool{
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "buscar_en_archivos",
+				Description: "Busca un texto literal (sin distinguir mayúsculas) dentro de archivos locales y devuelve ruta:línea.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"consulta": map[string]any{
+							"type":        "string",
+							"description": "Texto o símbolo a buscar dentro de los archivos.",
+						},
+						"carpeta": map[string]any{
+							"type":        "string",
+							"description": "Carpeta raíz opcional (por defecto '.' o 'sandbox').",
+						},
+					},
+					"required": []string{"consulta"},
+				},
+			},
+		},
+	}
 }
 
-// ToolsFromNames devuelve únicamente las herramientas activadas de forma individual para ahorrar tokens.
+// EmailTools declara la herramienta para preparar o enviar correos SMTP con confirmación [S/N].
+func EmailTools() []Tool {
+	return []Tool{
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "preparar_correo",
+				Description: "Prepara y propone enviar un correo electrónico SMTP (siempre pide confirmación explícita [S/N] al usuario antes de enviarlo).",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"para": map[string]any{
+							"type":        "string",
+							"description": "Dirección de correo del destinatario.",
+						},
+						"asunto": map[string]any{
+							"type":        "string",
+							"description": "Asunto del correo.",
+						},
+						"cuerpo": map[string]any{
+							"type":        "string",
+							"description": "Texto del mensaje en plano.",
+						},
+						"solo_borrador": map[string]any{
+							"type":        "boolean",
+							"description": "Si es true, guarda como borrador local sin enviar.",
+						},
+					},
+					"required": []string{"para", "asunto", "cuerpo"},
+				},
+			},
+		},
+	}
+}
+
+// AvailableTools combina herramientas de memoria y web según el perfil activo.
+func AvailableTools(enableMemory, enableWeb bool) []Tool {
+	return ToolsFromAll(enableMemory, enableMemory, enableWeb, enableWeb, false, false)
+}
+
+// ToolsFromNames devuelve únicamente las herramientas activadas de memoria/web (compatibilidad).
 func ToolsFromNames(saveError, searchMemory, webSearch, fetchURL bool) []Tool {
+	return ToolsFromAll(saveError, searchMemory, webSearch, fetchURL, false, false)
+}
+
+// ToolsFromAll devuelve únicamente las herramientas activadas de forma individual (1 a 6) para ahorrar tokens.
+func ToolsFromAll(saveError, searchMemory, webSearch, fetchURL, fileSearch, email bool) []Tool {
 	var tools []Tool
 	if saveError {
 		tools = append(tools, MemoryTools()[0])
@@ -200,6 +267,12 @@ func ToolsFromNames(saveError, searchMemory, webSearch, fetchURL bool) []Tool {
 	}
 	if fetchURL {
 		tools = append(tools, WebTools()[1])
+	}
+	if fileSearch {
+		tools = append(tools, FileSearchTools()[0])
+	}
+	if email {
+		tools = append(tools, EmailTools()[0])
 	}
 	return tools
 }

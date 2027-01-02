@@ -13,6 +13,8 @@ type ToolConfig struct {
 	SearchMemory bool `json:"buscar_errores"`
 	WebSearch    bool `json:"buscar_web"`
 	FetchURL     bool `json:"leer_pagina"`
+	FileSearch   bool `json:"buscar_en_archivos"`
+	Email        bool `json:"preparar_correo"`
 }
 
 // SyncFlags mantiene coherentes los indicadores generales EnableTools y EnableWeb.
@@ -134,6 +136,8 @@ func DefaultProfiles() map[string]Profile {
 				SearchMemory: true,
 				WebSearch:    false,
 				FetchURL:     false,
+				FileSearch:   false,
+				Email:        false,
 			},
 		},
 		"programador": {
@@ -152,6 +156,8 @@ func DefaultProfiles() map[string]Profile {
 				SearchMemory: true,
 				WebSearch:    true,
 				FetchURL:     true,
+				FileSearch:   true,
+				Email:        false,
 			},
 		},
 		"agente": {
@@ -170,6 +176,8 @@ func DefaultProfiles() map[string]Profile {
 				SearchMemory: true,
 				WebSearch:    true,
 				FetchURL:     true,
+				FileSearch:   true,
+				Email:        false,
 			},
 		},
 	}
@@ -263,6 +271,10 @@ func NormalizeToolName(raw string) (string, bool) {
 		return "buscar_web", true
 	case "4", "leer_pagina", "pagina", "url", "fetch":
 		return "leer_pagina", true
+	case "5", "buscar_en_archivos", "buscar_local", "grep", "encontrar", "archivos", "filesearch":
+		return "buscar_en_archivos", true
+	case "6", "preparar_correo", "correo", "correos", "email", "mail":
+		return "preparar_correo", true
 	default:
 		return "", false
 	}
@@ -284,6 +296,10 @@ func (c *Config) SetTool(name string, enabled bool) bool {
 		p.Tools.WebSearch = enabled
 	case "leer_pagina":
 		p.Tools.FetchURL = enabled
+	case "buscar_en_archivos":
+		p.Tools.FileSearch = enabled
+	case "preparar_correo":
+		p.Tools.Email = enabled
 	}
 	p.SyncFlags()
 	if c.Profiles == nil {
@@ -301,6 +317,8 @@ func (c *Config) SetAllTools(enabled bool) {
 		SearchMemory: enabled,
 		WebSearch:    enabled,
 		FetchURL:     enabled,
+		FileSearch:   enabled,
+		Email:        enabled,
 	}
 	p.SyncFlags()
 	if c.Profiles == nil {
@@ -309,7 +327,7 @@ func (c *Config) SetAllTools(enabled bool) {
 	c.Profiles[p.Name] = p
 }
 
-// ActiveToolsCount devuelve cuántas herramientas están activas (0 a 4).
+// ActiveToolsCount devuelve cuántas herramientas están activas (0 a 6).
 func (p Profile) ActiveToolsCount() int {
 	n := 0
 	if p.Tools.SaveError {
@@ -322,6 +340,12 @@ func (p Profile) ActiveToolsCount() int {
 		n++
 	}
 	if p.Tools.FetchURL {
+		n++
+	}
+	if p.Tools.FileSearch {
+		n++
+	}
+	if p.Tools.Email {
 		n++
 	}
 	return n
@@ -349,6 +373,8 @@ func buildFromEnv(envFile string, loaded bool) Config {
 				SearchMemory: envBool(prefix+"TOOL_BUSCAR_ERRORES", enableTools),
 				WebSearch:    envBool(prefix+"TOOL_BUSCAR_WEB", enableWeb),
 				FetchURL:     envBool(prefix+"TOOL_LEER_PAGINA", enableWeb),
+				FileSearch:   envBool(prefix+"TOOL_BUSCAR_ARCHIVOS", base.Tools.FileSearch),
+				Email:        envBool(prefix+"TOOL_CORREOS", base.Tools.Email),
 			},
 		}
 		p.SyncFlags()
