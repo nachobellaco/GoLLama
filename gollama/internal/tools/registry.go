@@ -13,6 +13,8 @@ func RegisterDefaults(r *core.Registry) {
 	r.Register(&truthModule{})
 	r.Register(&webModule{})
 	r.Register(&filesModule{})
+	r.Register(&grepModule{})
+	r.Register(&emailModule{})
 	r.Register(&sandboxModule{})
 	r.Register(&plannerModule{})
 }

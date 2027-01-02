@@ -49,9 +49,11 @@ func (m *infoModule) HandleCommand(_ context.Context, host core.UIHost, hub *cor
 		b.WriteString("  · memoria      — /memoria, /guardar, /olvidar (guardar_error, buscar_errores)\n")
 		b.WriteString("  · verdad       — /verdad, /auditar (registros [PROBADO]/[OPINIÓN] y auditoría)\n")
 		b.WriteString("  · web          — /buscar, /web, /web temas|ejemplos|guardar (buscar_web, leer_pagina)\n")
-		b.WriteString("  · archivos     — /archivo, /leer, /file, /resumir (lectura adaptativa al CTX)\n")
-		b.WriteString("  · sandbox      — /sandbox on|off|ruta|ls|cat|deshacer|env|py|go|revisar|mejorar\n")
-		b.WriteString("  · planificador — /plan, /plan limpiar, /ejecutar (bucle controlado)\n")
+		b.WriteString("  · archivos       — /archivo, /leer, /file, /resumir (lectura adaptativa al CTX)\n")
+		b.WriteString("  · buscador_local — /buscar_local (/grep), /buscar_archivo (/find)\n")
+		b.WriteString("  · correos        — /correo estado|borrador|borradores|prueba|enviar (SMTP/.env)\n")
+		b.WriteString("  · sandbox        — /sandbox on|off|ruta|ls|cat|deshacer|env|py|go|revisar|mejorar\n")
+		b.WriteString("  · planificador   — /plan, /plan limpiar, /ejecutar (bucle controlado)\n")
 		if hub != nil && hub.Config != nil {
 			fmt.Fprintf(&b, "\nPara agregar otra herramienta: crea un archivo en internal/tools/ y regístralo en registry.go (no hace falta tocar core ni tui).\nArchivo .env activo: %s (cargado=%v)", hub.Config.EnvFile, hub.Config.EnvLoaded)
 		}

@@ -1111,6 +1111,30 @@ AGENT_SLEEP_SEC=3</pre>
         notes: "Alias: /prompts. Verifica tamaños reales de los prompts externos antes de recargar."
       },
       {
+        cmd: "/buscar_local <texto> [carpeta]",
+        cat: "web",
+        catLabel: "Archivos",
+        desc: "Busca texto literal dentro de archivos locales mostrando ruta:línea sin gastar tokens leyendo archivos enteros.",
+        example: "/buscar_local HandleCommand internal/tools",
+        notes: "Alias: /grep, /encontrar. Omite binarios, .git, node_modules y archivos >512 KB."
+      },
+      {
+        cmd: "/buscar_archivo <nombre|patrón> [carpeta]",
+        cat: "web",
+        catLabel: "Archivos",
+        desc: "Localiza archivos por nombre o patrón glob (*.go, *.lua, etc.) con tamaño en bytes.",
+        example: "/buscar_archivo *.lua sandbox",
+        notes: "Alias: /find. Módulo desacoplado internal/tools/mod_grep.go."
+      },
+      {
+        cmd: "/correo [estado|borrador|borradores|prueba|enviar]",
+        cat: "nucleo",
+        catLabel: "Núcleo",
+        desc: "Gestiona borradores locales y envío seguro de correos SMTP/TLS configurado en .env.",
+        example: "/correo enviar ana@ejemplo.com | Estado | Todo listo",
+        notes: "Variables: SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_TLS_MODE. Siempre pide [S/N]."
+      },
+      {
         cmd: "/ajustes",
         cat: "nucleo",
         catLabel: "Núcleo",
