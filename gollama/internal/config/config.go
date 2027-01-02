@@ -271,7 +271,7 @@ func NormalizeToolName(raw string) (string, bool) {
 		return "buscar_web", true
 	case "4", "leer_pagina", "pagina", "url", "fetch":
 		return "leer_pagina", true
-	case "5", "buscar_en_archivos", "buscar_local", "grep", "encontrar", "archivos", "filesearch":
+	case "5", "buscar_en_archivos", "buscar_local", "grep", "encontrar", "archivos", "filesearch", "comparar_archivos", "comparar", "diff", "comparador", "stat":
 		return "buscar_en_archivos", true
 	case "6", "preparar_correo", "correo", "correos", "email", "mail":
 		return "preparar_correo", true

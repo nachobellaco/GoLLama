@@ -1953,9 +1953,9 @@ func (a *app) startChatTurn(prompt string) {
 						toolOutput = "Herramienta leer_pagina desactivada por el usuario."
 						allowed = false
 					}
-				case "buscar_en_archivos":
+				case "buscar_en_archivos", "comparar_archivos":
 					if !active.Tools.FileSearch {
-						toolOutput = "Herramienta buscar_en_archivos desactivada por el usuario."
+						toolOutput = fmt.Sprintf("Herramienta %s desactivada por el usuario.", tc.Function.Name)
 						allowed = false
 					}
 				case "preparar_correo":
@@ -2802,7 +2802,7 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{"2", "buscar_errores", p.Tools.SearchMemory, "Buscar en memoria antes de responder", llama.EstimateToolTokens(llama.ToolsFromAll(false, true, false, false, false, false))},
 			{"3", "buscar_web", p.Tools.WebSearch, "Permitir búsquedas automáticas en internet", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, true, false, false, false))},
 			{"4", "leer_pagina", p.Tools.FetchURL, "Permitir leer una URL pública indicada", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, true, false, false))},
-			{"5", "buscar_en_archivos", p.Tools.FileSearch, "Buscar texto local (internal/filesearch/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, true, false))},
+			{"5", "archivos_locales", p.Tools.FileSearch, "Buscar, comparar (diff/SHA-256) e inspeccionar (internal/filesearch/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, true, false))},
 			{"6", "preparar_correo", p.Tools.Email, "Preparar/enviar correo SMTP con [S/N] (internal/email/)", llama.EstimateToolTokens(llama.ToolsFromAll(false, false, false, false, false, true))},
 		}
 		for _, it := range items {

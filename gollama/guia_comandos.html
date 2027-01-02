@@ -1092,7 +1092,7 @@ AGENT_SLEEP_SEC=3</pre>
         catLabel: "Núcleo",
         desc: "Abre el panel de ahorro de tokens o activa/apaga individualmente cada herramienta automática.",
         example: "/herramientas on 5",
-        notes: "1:guardar_error · 2:buscar_errores · 3:buscar_web · 4:leer_pagina · 5:buscar_en_archivos · 6:preparar_correo. Atajo: F3."
+        notes: "1:guardar_error · 2:buscar_errores · 3:buscar_web · 4:leer_pagina · 5:archivos_locales (buscar + comparar) · 6:preparar_correo. Atajo: F3."
       },
       {
         cmd: "/modulos",
@@ -1124,7 +1124,31 @@ AGENT_SLEEP_SEC=3</pre>
         catLabel: "Archivos",
         desc: "Localiza archivos por nombre o patrón glob (*.go, *.lua, etc.) con tamaño en bytes.",
         example: "/buscar_archivo *.lua sandbox",
-        notes: "Alias: /find. Motor en internal/filesearch/search.go (herramienta #5 en F3)."
+        notes: "Alias: /find. Motor en internal/filesearch/ (herramienta #5 en F3)."
+      },
+      {
+        cmd: "/comparar <archivoA> <archivoB>",
+        cat: "web",
+        catLabel: "Archivos",
+        desc: "Compara dos archivos locales fuera del sandbox usando SHA-256, detección de binarios y diff unificado (+N / -M).",
+        example: "/comparar .env .env.example",
+        notes: "Alias: /diff, /cmp. Incluido en herramienta #5 (internal/filesearch/diff.go)."
+      },
+      {
+        cmd: "/archivo_info <ruta>",
+        cat: "web",
+        catLabel: "Archivos",
+        desc: "Muestra tamaño, fecha de modificación, líneas, tipo (texto/binario) y hash SHA-256 de un archivo local.",
+        example: "/archivo_info ./go.mod",
+        notes: "Alias: /stat, /info_archivo. Motor central en internal/filesearch/files.go."
+      },
+      {
+        cmd: "/listar_dir [carpeta]",
+        cat: "web",
+        catLabel: "Archivos",
+        desc: "Lista carpetas y archivos de una ruta local fuera del sandbox con tamaño en bytes.",
+        example: "/listar_dir internal/filesearch",
+        notes: "Alias: /dir. Motor central en internal/filesearch/files.go."
       },
       {
         cmd: "/correo [estado|borrador|borradores|prueba|enviar]",

@@ -181,7 +181,7 @@ func WebTools() []Tool {
 	}
 }
 
-// FileSearchTools declara la herramienta para buscar texto literal en archivos locales.
+// FileSearchTools declara las herramientas locales de archivos fuera del sandbox (buscar texto y comparar archivos).
 func FileSearchTools() []Tool {
 	return []Tool{
 		{
@@ -202,6 +202,27 @@ func FileSearchTools() []Tool {
 						},
 					},
 					"required": []string{"consulta"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name:        "comparar_archivos",
+				Description: "Compara dos archivos locales fuera del sandbox (SHA-256, detección de binarios y diff unificado línea a línea).",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"archivo_a": map[string]any{
+							"type":        "string",
+							"description": "Ruta del primer archivo (original).",
+						},
+						"archivo_b": map[string]any{
+							"type":        "string",
+							"description": "Ruta del segundo archivo (modificado).",
+						},
+					},
+					"required": []string{"archivo_a", "archivo_b"},
 				},
 			},
 		},
@@ -269,7 +290,7 @@ func ToolsFromAll(saveError, searchMemory, webSearch, fetchURL, fileSearch, emai
 		tools = append(tools, WebTools()[1])
 	}
 	if fileSearch {
-		tools = append(tools, FileSearchTools()[0])
+		tools = append(tools, FileSearchTools()...)
 	}
 	if email {
 		tools = append(tools, EmailTools()[0])
