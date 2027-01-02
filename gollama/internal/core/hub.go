@@ -4,12 +4,14 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/usuario/gollama/internal/config"
 	"github.com/usuario/gollama/internal/llama"
 	"github.com/usuario/gollama/internal/memory"
 	"github.com/usuario/gollama/internal/planner"
 	"github.com/usuario/gollama/internal/truth"
+	"github.com/usuario/gollama/internal/websearch"
 )
 
 // Hub exporta todas las conexiones y servicios centrales que las herramientas
@@ -34,16 +36,41 @@ func (h *Hub) RefreshClients(primary, code, embed *llama.Client) {
 	h.EmbedClient = embed
 }
 
+type hubEmbedAdapter struct {
+	client *llama.Client
+	model  string
+}
+
+func (e *hubEmbedAdapter) Embed(ctx context.Context, texts []string) ([][]float64, error) {
+	embedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return e.client.Embed(embedCtx, e.model, texts)
+}
+
+// Embedder devuelve un adaptador semántico listo para memory.SearchSemantic si Embeddings está activo.
+func (h *Hub) Embedder() memory.Embedder {
+	if h == nil || h.Config == nil || !h.Config.EmbedEnabled || strings.TrimSpace(h.Config.EmbedURL) == "" || h.EmbedClient == nil {
+		return nil
+	}
+	return &hubEmbedAdapter{client: h.EmbedClient, model: h.Config.EmbedModel}
+}
+
 // UIHost es el contrato que la interfaz exporta hacia las herramientas desacopladas.
-// Permite registrar logs, eventos, consumo de tokens y pedir confirmaciones [S/N]
-// sin acoplar ninguna herramienta a los detalles internos de tui.go.
+// Permite registrar logs, eventos, consumo de tokens, confirmaciones [S/N], tareas en segundo plano,
+// paneles y caché compartida de web sin acoplar ninguna herramienta a tui.go.
 type UIHost interface {
 	Log(level string, text string)
 	LogEvent(tag string, detail string)
 	AddTokens(slot string, tokens int)
 	Confirm(ctx context.Context, title, body, yesLabel, noLabel string) bool
+	RunAsync(label string, fn func(ctx context.Context)) bool
+	OpenPanel(name string)
 	EffectiveBudget(slot string) int
 	ActiveSlot() string
+	LastSearchResults() []websearch.Result
+	SetLastSearchResults(results []websearch.Result)
+	LastWebPage() *websearch.PageContent
+	SetLastWebPage(page *websearch.PageContent)
 }
 
 // CommandHelp describe un comando expuesto por un módulo para el menú de Ayuda.

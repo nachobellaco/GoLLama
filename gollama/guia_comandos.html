@@ -1039,6 +1039,14 @@ AGENT_SLEEP_SEC=3</pre>
         notes: "Mantiene respaldo automático .bak para deshacer si no convence."
       },
       {
+        cmd: "/sandbox ls",
+        cat: "sandbox",
+        catLabel: "Sandbox",
+        desc: "Lista los scripts seguros detectados en ./sandbox/ con su ruta relativa y tamaño en bytes.",
+        example: "/sandbox ls",
+        notes: "Alias: /sandbox lista, /sandbox list. Implementado en el módulo desacoplado internal/tools/mod_sandbox.go."
+      },
+      {
         cmd: "/sandbox env | py | go",
         cat: "sandbox",
         catLabel: "Sandbox",

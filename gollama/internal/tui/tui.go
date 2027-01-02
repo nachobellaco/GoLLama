@@ -3,7 +3,6 @@ package tui
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -103,26 +102,6 @@ type truthChoiceRequest struct {
 	summary string
 	oldID   string
 	replyCh chan string
-}
-
-type saveErrorArgs struct {
-	Context  string   `json:"contexto"`
-	Error    string   `json:"error"`
-	Solution string   `json:"solucion"`
-	Tags     []string `json:"etiquetas"`
-}
-
-type searchErrorArgs struct {
-	Query string `json:"consulta"`
-}
-
-type searchWebArgs struct {
-	Query      string `json:"consulta"`
-	MaxResults int    `json:"max_resultados"`
-}
-
-type fetchWebArgs struct {
-	URL string `json:"url"`
 }
 
 type uiEventKind int
@@ -1373,6 +1352,16 @@ func (a *app) historyNext() {
 }
 
 func (a *app) handleSubmit(prompt string) {
+	// Despachar primero comandos publicados por módulos desacoplados en internal/tools/registry.go.
+	if a.registry != nil && strings.HasPrefix(prompt, "/") {
+		if handled, err := a.registry.DispatchCommand(a.ctx, tuiUIHost{app: a}, a.hub, prompt); handled {
+			if err != nil {
+				a.addLog(msgError, err.Error())
+			}
+			return
+		}
+	}
+
 	switch {
 	case prompt == "/salir" || prompt == "/exit" || prompt == "/quit":
 		a.quitting = true
@@ -1662,10 +1651,6 @@ func (a *app) handleSubmit(prompt string) {
 		a.listModelsAsync()
 		return
 
-	case prompt == "/memoria":
-		a.panel = panelMemory
-		return
-
 	case prompt == "/verdad" || prompt == "/verdades":
 		a.handleTruthCommand("")
 		return
@@ -1677,16 +1662,6 @@ func (a *app) handleSubmit(prompt string) {
 
 	case prompt == "/auditar" || strings.HasPrefix(prompt, "/auditar "):
 		a.startAuditScript(strings.TrimSpace(strings.TrimPrefix(prompt, "/auditar")))
-		return
-
-	case strings.HasPrefix(prompt, "/olvidar "):
-		id := strings.TrimSpace(strings.TrimPrefix(prompt, "/olvidar "))
-		if a.mem.Delete(id) {
-			a.logEvent("MEMORY_DELETE", fmt.Sprintf("id=%s", id))
-			a.addLog(msgOK, fmt.Sprintf("Regla %s eliminada.", id))
-		} else {
-			a.addLog(msgWarn, fmt.Sprintf("No se encontró la regla %s.", id))
-		}
 		return
 
 	case strings.HasPrefix(prompt, "/guardar ") || strings.HasPrefix(prompt, "/guardar_archivo ") || strings.HasPrefix(prompt, "/guardar_script "):
@@ -1717,16 +1692,6 @@ func (a *app) handleSubmit(prompt string) {
 	case prompt == "/archivo" || prompt == "/leer" || prompt == "/file" || prompt == "/resumir" || prompt == "/resume":
 		a.addLog(msgSystem, "Uso: /archivo <ruta> [orden]  (alias: /leer, /file, /resumir, /resume)")
 		return
-	}
-
-	// Despachar comandos publicados por módulos desacoplados registrados en internal/tools/registry.go.
-	if a.registry != nil && strings.HasPrefix(prompt, "/") {
-		if handled, err := a.registry.DispatchCommand(a.ctx, tuiUIHost{app: a}, a.hub, prompt); handled {
-			if err != nil {
-				a.addLog(msgError, err.Error())
-			}
-			return
-		}
 	}
 
 	if a.busy {
@@ -2193,116 +2158,6 @@ func (a *app) startManualNoteSave(rawArg string) {
 	}()
 }
 
-func langToExt(lang string) string {
-	switch strings.ToLower(strings.TrimSpace(lang)) {
-	case "python", "py":
-		return ".py"
-	case "lua":
-		return ".lua"
-	case "go", "golang":
-		return ".go"
-	case "javascript", "js":
-		return ".js"
-	case "typescript", "ts":
-		return ".ts"
-	case "bash", "sh":
-		return ".sh"
-	case "sql":
-		return ".sql"
-	case "rust", "rs":
-		return ".rs"
-	case "c":
-		return ".c"
-	case "cpp", "c++":
-		return ".cpp"
-	default:
-		return ".txt"
-	}
-}
-
-func commentPrefixForExt(ext string) string {
-	switch ext {
-	case ".py", ".sh":
-		return "# "
-	case ".lua", ".sql":
-		return "-- "
-	case ".go", ".js", ".ts", ".rs", ".c", ".cpp":
-		return "// "
-	default:
-		return "# "
-	}
-}
-
-func sanitizeSlug(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		} else if r == ' ' || r == '-' || r == '_' {
-			if b.Len() > 0 && !strings.HasSuffix(b.String(), "_") {
-				b.WriteByte('_')
-			}
-		}
-		if b.Len() >= 28 {
-			break
-		}
-	}
-	res := strings.Trim(b.String(), "_")
-	if res == "" {
-		return "web"
-	}
-	return res
-}
-
-func (a *app) saveWebExample(ctx context.Context, page websearch.PageContent, ex websearch.CodeExample, customName string) {
-	ext := langToExt(ex.Lang)
-	fileName := strings.TrimSpace(customName)
-	if fileName == "" {
-		fileName = fmt.Sprintf("web_ej%d_%s%s", ex.Index, sanitizeSlug(ex.Section), ext)
-	} else {
-		fileName = filepath.Base(fileName)
-		if filepath.Ext(fileName) == "" {
-			fileName += ext
-		}
-	}
-
-	targetFile := filepath.Join(a.cfg.SandboxDir, fileName)
-	cmt := commentPrefixForExt(filepath.Ext(fileName))
-	fileContent := fmt.Sprintf("%sFuente fiable: %s\n%sSección: %s (Ejemplo #%d)\n\n%s\n",
-		cmt, page.URL, cmt, ex.Section, ex.Index, ex.Code)
-
-	preview := fmt.Sprintf("Guardar ejemplo #%d en sandbox y memoria fiable:\nOrigen: %s\nSección: %s (%s)\nArchivo: %s\n\nCódigo:\n%s",
-		ex.Index, page.URL, ex.Section, ex.Lang, targetFile, previewSnippet(ex.Code, 280))
-
-	ok := a.askConfirm(ctx, fmt.Sprintf("Guardar Ejemplo #%d de la web", ex.Index), preview, "S: Guardar", "N: Cancelar")
-	if !ok {
-		a.emitLog(msgSystem, "Guardado de ejemplo web cancelado.")
-		return
-	}
-
-	_ = os.MkdirAll(a.cfg.SandboxDir, 0o755)
-	if err := os.WriteFile(targetFile, []byte(fileContent), 0o644); err != nil {
-		a.emitLog(msgError, fmt.Sprintf("No se pudo escribir %s: %v", targetFile, err))
-		return
-	}
-
-	title := fmt.Sprintf("Ejemplo #%d (%s) — Fuente: %s", ex.Index, ex.Section, page.URL)
-	memSolution := fmt.Sprintf("Fuente fiable: %s\nSección: %s\nArchivo sandbox: %s\n\n```%s\n%s\n```",
-		page.URL, ex.Section, fileName, ex.Lang, ex.Code)
-	tags := []string{ex.Lang, "web", "ejemplo", "fuente_fiable", fileName}
-
-	saved, err := a.mem.Save(ex.Lang, title, memSolution, tags)
-	if err != nil {
-		a.emitLog(msgWarn, fmt.Sprintf("Archivo guardado en %s, pero falló memoria: %v", targetFile, err))
-		return
-	}
-
-	a.logEvent("WEB_SAVE", fmt.Sprintf("ej=%d url=%s file=%s id=%s", ex.Index, page.URL, targetFile, saved.ID))
-	a.logEvent("MEMORY_SAVE", fmt.Sprintf("web_example id=%s file=%s", saved.ID, fileName))
-	a.emitLog(msgOK, fmt.Sprintf("Ejemplo #%d guardado en %s y en memoria fiable (%s) citando %s.",
-		ex.Index, targetFile, saved.ID, page.URL))
-}
-
 func formatActiveWebReference(page websearch.PageContent) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n\n[REFERENCIA ACTIVA DE LA PÁGINA CARGADA: %s", page.URL)
@@ -2508,102 +2363,6 @@ func (a *app) startChatTurn(prompt string) {
 
 		case prompt == "/web" || strings.HasPrefix(prompt, "/web "):
 			rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/web"))
-
-			// Subcomando: /web temas
-			if rest == "temas" || rest == "topics" || rest == "secciones" {
-				if webSnap == nil {
-					a.emitLog(msgWarn, "No hay ninguna página web cargada aún. Carga una primero con: /web <url> o /web <#>")
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				if len(webSnap.Topics) == 0 {
-					a.emitLog(msgWarn, fmt.Sprintf("No se detectó un índice estructurado de temas en %s.", webSnap.URL))
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				var b strings.Builder
-				fmt.Fprintf(&b, "Temas abordados en %s (%d secciones):", webSnap.URL, len(webSnap.Topics))
-				for i, t := range webSnap.Topics {
-					fmt.Fprintf(&b, "\n  %d. %s", i+1, t)
-				}
-				b.WriteString("\n\nTip: usa '/web ejemplos' para ver los bloques de código o '/web guardar <#ejemplo>' para guardarlos.")
-				a.emitLog(msgOK, b.String())
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-
-			// Subcomando: /web ejemplos o /web codigo
-			if rest == "ejemplos" || rest == "codigo" || rest == "código" || rest == "examples" {
-				if webSnap == nil {
-					a.emitLog(msgWarn, "No hay ninguna página web cargada aún. Carga una primero con: /web <url> o /web <#>")
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				if len(webSnap.Examples) == 0 {
-					a.emitLog(msgWarn, fmt.Sprintf("No se encontraron bloques de código en %s.", webSnap.URL))
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				var b strings.Builder
-				fmt.Fprintf(&b, "Ejemplos de código extraídos de %s (%d ejemplos):", webSnap.URL, len(webSnap.Examples))
-				for _, ex := range webSnap.Examples {
-					fmt.Fprintf(&b, "\n\n--- [Ejemplo %d] Sección: %s (%s) ---\n%s", ex.Index, ex.Section, ex.Lang, ex.Code)
-				}
-				b.WriteString("\n\nTip: usa /web guardar <#ejemplo> [nombre] para guardarlo en sandbox/ y memoria.")
-				a.emitLog(msgOK, b.String())
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-
-			// Subcomando: /web guardar <#ejemplo> [nombre_archivo]
-			if strings.HasPrefix(rest, "guardar ") || rest == "guardar" {
-				arg := strings.TrimSpace(strings.TrimPrefix(rest, "guardar"))
-				if webSnap == nil {
-					a.emitLog(msgWarn, "No hay ninguna página web cargada para guardar ejemplos.")
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				if len(webSnap.Examples) == 0 {
-					a.emitLog(msgWarn, "La página actual no contiene ejemplos de código para guardar.")
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				if arg == "" {
-					a.emitLog(msgWarn, fmt.Sprintf("Indica qué ejemplo guardar (1 a %d). Ej: /web guardar 1 [archivo.py]", len(webSnap.Examples)))
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				parts := strings.Fields(arg)
-				idx, err := strconv.Atoi(parts[0])
-				if err != nil || idx < 1 || idx > len(webSnap.Examples) {
-					a.emitLog(msgWarn, fmt.Sprintf("Número de ejemplo inválido (%s). Debe ser entre 1 y %d.", parts[0], len(webSnap.Examples)))
-					a.emit(uiEvent{kind: evDone})
-					return
-				}
-				ex := webSnap.Examples[idx-1]
-				customName := ""
-				if len(parts) > 1 {
-					customName = parts[1]
-				}
-				a.saveWebExample(workCtx, *webSnap, ex, customName)
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
-
-			if rest == "" {
-				msg := "Uso:\n  /web <url|#> [pregunta]  (ej: /web 1 ¿qué dice sobre precios?)\n  /web temas               (enumera los temas abordados en la última página)\n  /web ejemplos            (muestra los ejemplos de código extraídos)\n  /web guardar <#ejemplo>  (guarda el ejemplo oficial en sandbox y memoria)"
-				if len(searchSnap) > 0 {
-					var b strings.Builder
-					b.WriteString(msg + "\n\nEnlaces guardados de la última búsqueda:")
-					for i, r := range searchSnap {
-						fmt.Fprintf(&b, "\n  %d. %s — %s", i+1, r.Title, r.URL)
-					}
-					msg = b.String()
-				}
-				a.emitLog(msgWarn, msg)
-				a.emit(uiEvent{kind: evDone})
-				return
-			}
 			parts := strings.SplitN(rest, " ", 2)
 			rawTarget := strings.TrimSpace(parts[0])
 			targetURL := rawTarget
@@ -2875,115 +2634,47 @@ func (a *app) startChatTurn(prompt string) {
 
 			for _, tc := range res.ToolCalls {
 				var toolOutput string
+				allowed := true
 				switch tc.Function.Name {
 				case "buscar_errores":
 					if !active.Tools.SearchMemory {
 						toolOutput = "Herramienta buscar_errores desactivada por el usuario."
-						break
+						allowed = false
 					}
-					var args searchErrorArgs
-					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-					found := a.mem.SearchSemantic(workCtx, a.router.embedder(&cfgSnapshot), args.Query, 5)
-					raw, _ := json.Marshal(found)
-					toolOutput = string(raw)
-					tTok := estimateTokens(toolOutput)
-					a.logEvent("TOOL_CALL", fmt.Sprintf("buscar_errores q=%q res=%d tok~%d", args.Query, len(found), tTok))
-					a.emit(uiEvent{kind: evAddTokens, tokens: tTok})
-					a.emitLog(msgSystem, fmt.Sprintf("[herramienta buscar_errores: %q · %d res. · ~%d tok]", args.Query, len(found), tTok))
-
 				case "guardar_error":
 					if !active.Tools.SaveError {
 						toolOutput = "Herramienta guardar_error desactivada por el usuario."
-						break
+						allowed = false
 					}
-					var args saveErrorArgs
-					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-						toolOutput = "Argumentos inválidos para guardar_error."
-						break
-					}
-					summary := args.Solution
-					if args.Context != "nota" && args.Error != args.Solution {
-						summary = fmt.Sprintf("%s -> %s", truncateOneLine(args.Error, 90), truncateOneLine(args.Solution, 120))
-					}
-					if a.askConfirm(workCtx, "Guardar en memoria", summary, "S: Guardar", "N: Cancelar") {
-						saved, err := a.mem.Save(args.Context, args.Error, args.Solution, args.Tags)
-						if err != nil {
-							toolOutput = fmt.Sprintf("No se pudo guardar: %v", err)
-						} else {
-							a.logEvent("MEMORY_SAVE", fmt.Sprintf("tool=guardar_error id=%s", saved.ID))
-							a.emitLog(msgOK, fmt.Sprintf("Guardado en memoria (%s).", saved.ID))
-							toolOutput = fmt.Sprintf("Guardado confirmado por el usuario con ID %s.", saved.ID)
-						}
-					} else {
-						a.emitLog(msgSystem, "Guardado cancelado.")
-						toolOutput = "El usuario canceló el guardado en memoria."
-					}
-					tTok := estimateTokens(toolOutput)
-					a.logEvent("TOOL_CALL", fmt.Sprintf("guardar_error tok~%d", tTok))
-					a.emit(uiEvent{kind: evAddTokens, tokens: tTok})
-					a.emitLog(msgSystem, fmt.Sprintf("[herramienta guardar_error · ~%d tok]", tTok))
-
 				case "buscar_web":
 					if !active.Tools.WebSearch {
 						toolOutput = "Herramienta buscar_web desactivada por el usuario."
-						break
+						allowed = false
 					}
-					var args searchWebArgs
-					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-					maxRes := args.MaxResults
-					if maxRes <= 0 {
-						maxRes = cfgSnapshot.WebMaxResults
-					}
-					results, err := websearch.Search(workCtx, args.Query, maxRes)
-					if err != nil {
-						toolOutput = fmt.Sprintf("Error buscando en la web: %v", err)
-					} else {
-						if len(results) > 0 {
-							a.emit(uiEvent{kind: evSetSearchResults, searchResults: results})
-						}
-						toolOutput = websearch.FormatResultsForPrompt(args.Query, results)
-					}
-					tTok := estimateTokens(toolOutput)
-					a.logEvent("TOOL_CALL", fmt.Sprintf("buscar_web q=%q res=%d tok~%d", args.Query, len(results), tTok))
-					a.emit(uiEvent{kind: evAddTokens, tokens: tTok})
-					a.emitLog(msgSystem, fmt.Sprintf("[herramienta buscar_web: %q · %d res. · ~%d tok]", args.Query, len(results), tTok))
-
 				case "leer_pagina":
 					if !active.Tools.FetchURL {
 						toolOutput = "Herramienta leer_pagina desactivada por el usuario."
-						break
+						allowed = false
 					}
-					var args fetchWebArgs
-					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-					tFetch, tPrompt := computeWebCharBudgets(effectiveBudget, active.MaxTokens)
-					page, err := websearch.FetchURL(workCtx, args.URL, tFetch)
-					if err != nil {
-						toolOutput = fmt.Sprintf("Error leyendo la página: %v", err)
-					} else {
-						a.emit(uiEvent{kind: evSetWebPage, webPage: &page})
-						toolOutput = websearch.FormatPageForPromptBudgetWithInstructions(page, tPrompt, cfgSnapshot.Prompts.WebInstructions)
-					}
-					tTok := estimateTokens(toolOutput)
-					a.logEvent("TOOL_CALL", fmt.Sprintf("leer_pagina url=%s tok~%d", args.URL, tTok))
-					a.emit(uiEvent{kind: evAddTokens, tokens: tTok})
-					a.emitLog(msgSystem, fmt.Sprintf("[herramienta leer_pagina: %s · ~%d tok]", args.URL, tTok))
+				}
 
-				default:
-					if a.registry != nil {
-						if handled, out, callErr := a.registry.DispatchToolCall(workCtx, tuiUIHost{app: a}, a.hub, tc); handled {
-							if callErr != nil {
-								toolOutput = fmt.Sprintf("Error en herramienta %s: %v", tc.Function.Name, callErr)
-							} else {
-								toolOutput = out
-							}
-							tTok := estimateTokens(toolOutput)
-							a.logEvent("TOOL_CALL", fmt.Sprintf("mod=%s tok~%d", tc.Function.Name, tTok))
-							a.emit(uiEvent{kind: evAddTokens, tokens: tTok})
-							break
+				if allowed && a.registry != nil {
+					if handled, out, callErr := a.registry.DispatchToolCall(workCtx, tuiUIHost{app: a}, a.hub, tc); handled {
+						if callErr != nil {
+							toolOutput = fmt.Sprintf("Error en herramienta %s: %v", tc.Function.Name, callErr)
+						} else {
+							toolOutput = out
 						}
+					} else {
+						toolOutput = "Herramienta no soportada."
 					}
+				} else if allowed {
 					toolOutput = "Herramienta no soportada."
 				}
+
+				tTok := estimateTokens(toolOutput)
+				a.logEvent("TOOL_CALL", fmt.Sprintf("tool=%s tok~%d", tc.Function.Name, tTok))
+				a.emit(uiEvent{kind: evAddTokens, tokens: tTok})
 
 				reqMsgs = append(reqMsgs, llama.Message{
 					Role:       "tool",
@@ -4093,7 +3784,6 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiBold + ansiFgYellow, "WEB Y ARCHIVOS"},
 			{ansiFgWhite, "/buscar <q> -> busca en internet  |  Ej: /buscar euro en dolares"},
 			{ansiFgWhite, "/web <url|#> [preg] -> lee URL o #enlace de /buscar  |  Ej: /web https://es.wikipedia.org/wiki/Python"},
-			{ansiFgWhite, "/web temas | /web ejemplos | /web guardar <#> [arch] -> enumera temas, cita y guarda ejemplos"},
 			{ansiFgWhite, "/archivo <ruta> [orden] -> lee txt  |  Ej: /archivo ./guia.txt resume"},
 			{ansiFgWhite, "/resumir <ruta> -> resumen rápido (/leer /file /resume)  |  Ej: /resumir ./nota.md"},
 			{ansiFgWhite, "lee <url> -> lectura auto en charla  |  Ej: lee https://es.wikipedia.org/wiki/Go"},
@@ -4129,10 +3819,8 @@ func (a *app) renderPanel(out *strings.Builder, width, height, startRow int) {
 			{ansiFgWhite, "/restablecer -> volver a charla base  |  Ej: /restablecer"},
 			{ansiFgMuted, ""},
 			{ansiBold + ansiFgYellow, "MEMORIA DE NOTAS Y VERDAD (SQLite 5 MB)"},
-			{ansiFgWhite, "/memoria -> ver notas/errores (acceso: 3 roles)  |  Ej: /memoria"},
 			{ansiFgWhite, "/guardar <nota> · /guardar archivo <ruta> · /guardar script <nombre> · /guardar lua"},
 			{ansiFgWhite, "/guardar importar <data/errors_memory.json> -> importa notas a memoria JSON"},
-			{ansiFgWhite, "/olvidar <id> -> borra nota  |  Ej: /olvidar err-17355"},
 			{ansiFgWhite, "/verdad -> revisor/editor (éxitos, fallos, fallos ocultos, [PROBADO] vs [OPINIÓN MODELO])"},
 			{ansiFgWhite, "/verdad volumenes -> ver archivos verdad_001.db (rotación auto 5 MB)  |  Ej: /verdad volumenes"},
 			{ansiFgWhite, "/verdad buscar <q> | rol <rol> | fecha <hoy|semana|mes|todas> | tipo <exito|fallo|fallo_oculto|nota>"},
@@ -4934,4 +4622,89 @@ func (h tuiUIHost) ActiveSlot() string {
 	return h.app.activeModelSlot()
 }
 
+func (h tuiUIHost) RunAsync(label string, fn func(ctx context.Context)) bool {
+	if h.app == nil || h.app.busy || fn == nil {
+		return false
+	}
+	h.app.busy = true
+	h.app.busyStatus = label
+	workCtx, cancel := context.WithCancel(h.app.ctx)
+	h.app.taskCancel = cancel
+	go func() {
+		defer cancel()
+		fn(workCtx)
+		h.app.emit(uiEvent{kind: evDone})
+	}()
+	return true
+}
+
+func (h tuiUIHost) OpenPanel(name string) {
+	if h.app == nil {
+		return
+	}
+	h.app.panelScroll = 0
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "memoria", "memory":
+		h.app.panel = panelMemory
+	case "sandbox":
+		h.app.refreshSandboxScripts()
+		h.app.sandboxEnvMode = false
+		h.app.improvePromptMode = false
+		h.app.panel = panelSandbox
+	case "plan":
+		h.app.reloadPlan()
+		h.app.panel = panelPlan
+	case "verdad", "truth":
+		h.app.panel = panelTruth
+	case "ayuda", "help":
+		h.app.panel = panelHelp
+	case "log", "logs":
+		h.app.panel = panelLog
+	case "sesiones", "sessions":
+		h.app.panel = panelSessions
+	case "ajustes", "settings":
+		h.app.panel = panelSettings
+	case "modelos", "models":
+		h.app.panel = panelModels
+		h.app.checkPortsAsync()
+	case "herramientas", "tools":
+		h.app.panel = panelTools
+	case "", "none", "cerrar":
+		h.app.panel = panelNone
+	}
+}
+
+func (h tuiUIHost) LastSearchResults() []websearch.Result {
+	if h.app == nil || len(h.app.lastSearchResults) == 0 {
+		return nil
+	}
+	return append([]websearch.Result(nil), h.app.lastSearchResults...)
+}
+
+func (h tuiUIHost) SetLastSearchResults(results []websearch.Result) {
+	if h.app == nil {
+		return
+	}
+	h.app.emit(uiEvent{kind: evSetSearchResults, searchResults: append([]websearch.Result(nil), results...)})
+}
+
+func (h tuiUIHost) LastWebPage() *websearch.PageContent {
+	if h.app == nil || h.app.lastWebPage == nil {
+		return nil
+	}
+	cp := *h.app.lastWebPage
+	return &cp
+}
+
+func (h tuiUIHost) SetLastWebPage(page *websearch.PageContent) {
+	if h.app == nil {
+		return
+	}
+	var cp *websearch.PageContent
+	if page != nil {
+		p := *page
+		cp = &p
+	}
+	h.app.emit(uiEvent{kind: evSetWebPage, webPage: cp})
+}
 
