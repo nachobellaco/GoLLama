@@ -143,14 +143,17 @@ func runPlanCreation(ctx context.Context, host core.UIHost, hub *core.Hub, goal 
 		return
 	}
 
-	pTok := res.PromptTokens
-	gTok := res.CompletionTokens
+	var pTok, gTok int
 	approx := false
-	if pTok <= 0 {
+	if res.Timings != nil && res.Timings.PromptN > 0 {
+		pTok = res.Timings.PromptN
+	} else {
 		pTok = estimateTokens(sysPrompt) + estimateTokens(cleanGoal) + 8
 		approx = true
 	}
-	if gTok <= 0 {
+	if res.Timings != nil && res.Timings.PredictedN > 0 {
+		gTok = res.Timings.PredictedN
+	} else {
 		gTok = estimateTokens(res.Text)
 		approx = true
 	}
